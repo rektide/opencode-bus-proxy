@@ -4,8 +4,8 @@ title: Operating the event gateway
 description: Gateway operation with native discovery contribution and opt-in independent OTLP/native ClickHouse completed-span destinations.
 resource: /doc/event-multiplexer/operations.md
 status: maintained
-revised_by: model:openai/gpt-6.1-sol#xhigh
-date: 2026-10-11
+revised_by: model:zai-coding-plan/glm-5.3#max
+date: 2026-11-09
 sources:
   - resource: opencode://ses_ed2d6efafffeJebEhJ6FDRWIeF
     title: Native telemetry build/configuration/table setup, coexistence and bounded lifecycle additions; existing gateway guidance retained
@@ -21,6 +21,8 @@ sources:
     title: Native discovery, enrichment, stomp and watcher direction
   - resource: opencode://ses_ec367db07ffeXxqPpfAZWBTUkc
     title: Merge of native-discovery-20261012 into main; topology ownership adjusted for deferred service-manager adoption
+  - resource: opencode://ses_e3dfb1da5ffekgzGvfNuIKD61b
+    title: Native inotify record watching replacing the retired Bun watcher bridge
 ---
 
 # Operating the event gateway
@@ -30,7 +32,7 @@ sources:
 Implementation ownership is described in the
 [crate map](../../README.md#layout-and-verification) and
 [gateway architecture](../../design/event-multiplexer/architecture.md#crate-boundaries).
-Native contribution/restoration and the Effect watcher live in
+Native contribution/restoration and native record watching live in
 `integrations/discovery`. `integrations/service-manager` is a standalone
 listener/notification policy extraction whose adoption by the daemon is pending;
 the daemon still owns its activation, fdstore, watchdog and handover policy
@@ -128,6 +130,11 @@ editing another user's private discovery slot without a deliberate policy.
   It supports an older publisher that knows only its bind URL. Only the proxy
   stomps; there is no origin watcher continually fighting it.
 
+Record invalidation strategy is selected with `--service-watch` /
+`BUS_PROXY_SERVICE_WATCH`: `notify` (default whenever a service file is
+selected) or explicit `poll` (see
+[native record watching](#native-record-watching) below).
+
 `--service-url` / `BUS_PROXY_SERVICE_URL` overrides the advertised local HTTP
 origin. Otherwise use the actual bound/adopted socket and port, with wildcard
 IPv4/IPv6 mapped to loopback. Upstream stays the independently configured
@@ -178,40 +185,43 @@ Origin restarts publish fresh identity; contribution always uses that new
 PID/version/id, not a cached startup record. A changed password is not guessed:
 coordinate the daemon's shared credential/start with the origin.
 
-### Reuse the existing Effect watcher
+### Native record watching
 
-Rust/Tokio cannot directly execute the Effect-TS watcher. The optional bridge
-is a Bun child **supervised by the daemon**, emitting only ready/change/error
-markers; it never reads or writes record contents. Registration ownership and
-the real proxy PID stay in Rust. Explicitly supply:
+`--service-watch notify` (the default whenever a service file is selected) is
+a native inotify watcher — through the `notify` crate, one watch on the
+record's **parent directory**, non-recursive — with no Bun, TypeScript, or
+OpenCode checkout involved anywhere in this repository. The blocking forwarder
+thread filters events to the record's own path, so atomic temp+rename
+publication, in-place modification, and delete/recreate cycles are all seen
+on the final name, and it never reads or writes record contents. Bursts
+coalesce into a single invalidation using a fixed 75ms window from the first
+matching event, matching the retired Effect watcher bridge's semantics.
 
 ```sh
 opencode-bus-proxy --upstream http://127.0.0.1:49373 \
   --listen 127.0.0.1:49372 --password-file /path/to/shared-password \
   --service-file /absolute/state/opencode/service-local.json \
-  --service-mode stomp \
-  --service-watch-helper /path/to/opencode-bus-proxy/script/service-watch.ts \
-  --service-watch-source /path/to/opencode-working
+  --service-mode stomp
 ```
 
-Environment counterparts are BUS_PROXY_SERVICE_WATCH_HELPER and
-BUS_PROXY_SERVICE_WATCH_SOURCE. The source root must carry effect-watch's
-`packages/util/src/filesystem-watch-client.ts` and its installed dependencies.
-The helper calls FileSystemWatchClient.create(FileSystemWatch.fromEnvironment),
-watches the **parent directory**, then filters/coalesces the basename. This
-survives temp+rename publication and missing-file recreation without replacing
-the established watcher or vendoring another backend. Native/Watchman backend
-and watcher-disable environment controls remain the existing owner's. No
-OpenCode source composition/build occurs merely by using this helper.
+Explicit `--service-watch poll` / `BUS_PROXY_SERVICE_WATCH=poll` skips the
+filesystem watcher entirely and reconciles on the existing one-second
+cadence. With an active watcher and an owned record, events drive
+reconciliation plus a 30-second safety reread; while waiting for health or a
+publication, one-second retries continue. Byte-identical own writes are
+quiescent, even if they trigger another watch event.
 
-Tradeoff: enabling reuse requires Bun and the selected module checkout. With
-no helper, or while it fails/has been disabled, the daemon polls once per
-second. Failed helpers retry with capped backoff and a fixed warning, without
-logging module/record contents. With an active watcher and an owned record,
-events drive reconciliation plus a 30-second safety reread; while waiting for
-health or a publication, one-second retries continue. Byte-identical own
-writes are quiescent, even if they trigger another watch event. SIGTERM closes
-the helper's Effect scopes, with bounded forced cleanup if necessary.
+Tradeoffs, honestly: a watcher that cannot start, loses its record parent
+(removal or rename of the watched directory itself), or observes an inotify
+queue overflow reports **one fixed warning** and retries re-establishing the
+watch with capped backoff (1s doubling to 15s), while reconciliation falls
+back to one-second polling — a recreated parent directory is picked up by the
+next retry. Renaming the parent directory leaves the old path absent, so
+retries continue until it exists again; polling covers the gap. inotify watch
+limits (`fs.inotify.max_user_watches`) are the only kernel resource consumed.
+SIGTERM cancels supervision; the forwarder notices within its bounded poll
+window and closes the watch. No record or directory contents enter
+diagnostics.
 
 ### Atomicity, shutdown and the single-slot limitation
 
@@ -232,9 +242,10 @@ cross-process transactional guarantee is claimed. Removing this residual race
 would need a common publisher protocol or a separate discovery contract.
 
 Compfuzor exposes this as opt-in OPENCODE_BUS_PROXY_DISCOVERY, with default
-cooperative mode and default-on enrichment/watcher reuse. Select stomp
-explicitly for older publication or forced contact policy. Generation, build
-installation, activation and client restart are separate operator actions.
+cooperative mode and default-on enrichment/native record watching. Select
+stomp explicitly for older publication or forced contact policy.
+Generation, build installation, activation and client restart are separate
+operator actions.
 
 Related homes: [native publisher adaptation](../../../opencode-server-reg/doc/server-reg/publication.md)
 owns OpenCode's selection semantics; [discovery verification](discovery-verification.md)

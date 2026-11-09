@@ -4,8 +4,8 @@ title: OpenCode bus proxy
 description: Rust event gateway with optional caller-owned telemetry and independent OTLP/native ClickHouse export.
 resource: /README.md
 status: maintained
-revised_by: model:openai/gpt-6.1-sol#xhigh
-date: 2026-10-11
+revised_by: model:zai-coding-plan/glm-5.3#max
+date: 2026-11-09
 sources:
   - resource: opencode://ses_ed2d6efafffeJebEhJ6FDRWIeF
     title: Native telemetry build/layout/navigation additions; preexisting gateway description retained
@@ -15,6 +15,8 @@ sources:
     title: Native discovery feature description and crate rows merged from the branch
   - resource: opencode://ses_ec367db07ffeXxqPpfAZWBTUkc
     title: Merge of native-discovery-20261012 into main; layout rows and policy reconciliation
+  - resource: opencode://ses_e3dfb1da5ffekgzGvfNuIKD61b
+    title: Native notify record watching replacing the retired Bun watcher bridge
 ---
 
 # OpenCode bus proxy
@@ -67,9 +69,12 @@ For ordinary local clients, configure the new server-reg publisher's native
 Default `cooperate` mode supplements known endpoints without changing the
 publisher's contact. Explicit `--service-mode stomp` also redirects an eligible
 origin record after every publication, including older publishers. Enrichment
-is default-on independently of that routing choice. See
+is default-on independently of that routing choice. Record republication is
+noticed by a native inotify watcher on the record's parent directory; explicit
+`--service-watch poll` (`BUS_PROXY_SERVICE_WATCH`) forces plain one-second
+polling instead. See
 [native discovery](doc/event-multiplexer/operations.md#native-local-discovery)
-for the reused Effect watcher bridge, ownership and restoration boundaries.
+for the native record watcher, ownership and restoration boundaries.
 
 ```sh
 RUST_LOG=info,bus_proxy_gateway=debug target/release/opencode-bus-proxy \
@@ -137,7 +142,7 @@ silently losing frames or holding up other clients.
 | `core/router`   | Session index, atomic interest replacement, bounded queues, epochs          |
 | `core/gateway`  | Authentication, source lifecycle, HTTP and WebSocket transport              |
 | `integrations/service-manager` | Standalone listener/notification policy extraction; daemon adoption pending |
-| `integrations/discovery` | Optional native discovery contribution/restoration and owned Effect watcher |
+| `integrations/discovery` | Optional native discovery contribution/restoration and record watching |
 | `daemon`          | CLI, tracing, process supervision and shutdown, systemd integration         |
 | `telemetry/core`      | Caller-owned typed telemetry configuration, layers and provider composition |
 | `telemetry/arrow`     | Versioned collector-compatible Arrow schema; optional completed-span projection |
