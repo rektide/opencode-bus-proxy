@@ -25,11 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[command(version, about)]
 struct Arguments {
     /// Bus-smart origin with the routed event-source extension installed.
-    #[arg(
-        long,
-        env = "BUS_PROXY_UPSTREAM",
-        default_value = "http://127.0.0.1:4096"
-    )]
+    #[arg(long, env = "BUS_PROXY_UPSTREAM", default_value = "http://127.0.0.1:4096")]
     upstream: String,
 
     /// Bind address; defaults to 127.0.0.1:4097. Under systemd socket
@@ -57,29 +53,17 @@ struct Arguments {
     service_url: Option<String>,
 
     /// Cooperate supplements endpoints; stomp also reapplies this gateway's contact URL.
-    #[arg(
-        long,
-        env = "BUS_PROXY_SERVICE_MODE",
-        value_enum,
-        default_value = "cooperate"
-    )]
+    #[arg(long, env = "BUS_PROXY_SERVICE_MODE", value_enum, default_value = "cooperate")]
     service_mode: registration::Mode,
 
     /// Include public service/proxy endpoint descriptions (no additional secrets).
     #[arg(long, env = "BUS_PROXY_SERVICE_METADATA", default_value_t = true, action = clap::ArgAction::Set)]
     service_metadata: bool,
 
-    /// Bun invalidation helper reusing the existing Effect watcher (optional).
-    #[arg(long, env = "BUS_PROXY_SERVICE_WATCH_HELPER", requires_all = ["service_file", "service_watch_source"])]
-    service_watch_helper: Option<PathBuf>,
-
-    /// OpenCode source root containing effect-watch's util modules.
-    #[arg(
-        long,
-        env = "BUS_PROXY_SERVICE_WATCH_SOURCE",
-        requires = "service_watch_helper"
-    )]
-    service_watch_source: Option<PathBuf>,
+    /// Record invalidation for the discovery contribution: native inotify
+    /// watching (default) or forced one-second polling.
+    #[arg(long, env = "BUS_PROXY_SERVICE_WATCH", value_enum, default_value = "notify", requires = "service_file")]
+    service_watch: ServiceWatch,
 
     /// Explicitly allow an origin and gateway without authentication.
     #[arg(long)]
@@ -140,12 +124,7 @@ struct Arguments {
     handover_successor: Option<PathBuf>,
 
     /// Exact buffered transfer, or bounded drain to a clean downstream boundary.
-    #[arg(
-        long,
-        env = "BUS_PROXY_HANDOVER_MODE",
-        default_value = "buffered",
-        value_enum
-    )]
+    #[arg(long, env = "BUS_PROXY_HANDOVER_MODE", default_value = "buffered", value_enum)]
     handover_mode: ResetMode,
 
     /// Boundary-mode drain deadline in milliseconds (0..=30000).
@@ -155,6 +134,14 @@ struct Arguments {
     /// Compatibility probe only; does not load credentials, adopt FDs or start I/O.
     #[arg(long, hide = true)]
     check_handover_format: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ServiceWatch {
+    /// Native inotify watch on the record's parent directory.
+    Notify,
+    /// One-second polling only; no filesystem watcher.
+    Poll,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -206,8 +193,7 @@ fn main() -> Result<()> {
         std::process::id(),
     )?;
     let descriptors = if activation > 0 {
-        let descriptors =
-            systemd::activated_fds(activation, std::env::var("LISTEN_FDNAMES").ok().as_deref())?;
+        let descriptors = systemd::activated_fds(activation, std::env::var("LISTEN_FDNAMES").ok().as_deref())?;
         remove_activation_environment();
         descriptors
     } else {
@@ -260,41 +246,25 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
         unit,
         user: args.handover_user,
     });
-    let transient: Vec<_> = descriptors
-        .keys()
-        .filter(|n| n.starts_with("bp-"))
-        .cloned()
-        .collect();
-    let manifests: Vec<_> = transient
-        .iter()
-        .filter(|n| n.ends_with("-manifest"))
-        .cloned()
-        .collect();
+    let transient: Vec<_> = descriptors.keys().filter(|n| n.starts_with("bp-")).cloned().collect();
+    let manifests: Vec<_> = transient.iter().filter(|n| n.ends_with("-manifest")).cloned().collect();
     let image = if !transient.is_empty() {
         let manager = manager
             .as_ref()
             .ok_or("inherited handover requires --handover-unit; refusing any resumed I/O")?;
         // Invalidate every transferred store entry BEFORE restored owners can
         // advance. A subsequent crash must get only the retained listener.
-        manager
-            .invalidate(notify_socket.as_deref(), &transient)
-            .await?;
+        manager.invalidate(notify_socket.as_deref(), &transient).await?;
         if manifests.len() == 1 {
             match handover::read_image(descriptors.remove(&manifests[0]).unwrap()) {
-                Ok(image) if manifests[0] == format!("bp-{}-manifest", image.generation) => {
-                    Some(image)
-                }
+                Ok(image) if manifests[0] == format!("bp-{}-manifest", image.generation) => Some(image),
                 _ => {
-                    tracing::warn!(
-                        "invalid handover manifest; explicitly dropping inherited SSE/source transports"
-                    );
+                    tracing::warn!("invalid handover manifest; explicitly dropping inherited SSE/source transports");
                     None
                 }
             }
         } else {
-            tracing::warn!(
-                "incomplete handover: expected exactly one manifest; dropping inherited transports"
-            );
+            tracing::warn!("incomplete handover: expected exactly one manifest; dropping inherited transports");
             None
         }
     } else {
@@ -313,18 +283,13 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
         if args.listen.is_some_and(|expected| expected != address) {
             return Err("configured --listen does not match the inherited listener address".into());
         }
-        if image
-            .as_ref()
-            .is_some_and(|image| image.listener_address != address)
-        {
+        if image.as_ref().is_some_and(|image| image.listener_address != address) {
             return Err("handover listener address mismatch".into());
         }
         tracing::info!(%address, "listener adopted from systemd socket activation");
         TcpListener::from_std(listener)?
     } else {
-        let address = args
-            .listen
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4097)));
+        let address = args.listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4097)));
         let listener = TcpListener::bind(address).await?;
         // sd_notify fdstore: offer a self-bound listener to the manager so
         // Restart= keeps the listening socket. Only this branch stores — a
@@ -332,18 +297,16 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
         // retained by the manager, and re-storing would accumulate duplicate
         // entries. Best-effort: without a manager this is a no-op, and a
         // failed store only means restarts rebind.
-        if let Err(error) = systemd::fdstore(notify_socket.as_deref(), "listener", listener.as_fd())
-        {
+        if let Err(error) = systemd::fdstore(notify_socket.as_deref(), "listener", listener.as_fd()) {
             tracing::debug!(%error, "listener fdstore handoff to the service manager failed");
         }
         listener
     };
     let address = listener.local_addr()?;
     // Validate and acquire discovery's ownership lock before starting serving.
-    let watcher = args
-        .service_watch_helper
-        .zip(args.service_watch_source)
-        .map(|(helper, source)| registration::watch::Options { helper, source });
+    // Notify is the default whenever a service file is selected; poll is the
+    // explicit escape hatch for hosts where inotify is unavailable.
+    let watching = args.service_file.is_some() && args.service_watch != ServiceWatch::Poll;
     let registration = args
         .service_file
         .as_ref()
@@ -371,9 +334,7 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
                 (router, task, Some(imported))
             }
             Err(_) => {
-                tracing::warn!(
-                    "handover validation failed; inherited connections closed, starting a fresh source epoch"
-                );
+                tracing::warn!("handover validation failed; inherited connections closed, starting a fresh source epoch");
                 let (router, task) = Router::spawn(limits, shutdown.clone())?;
                 (router, task, None)
             }
@@ -394,15 +355,9 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
         imported,
     ));
     tracing::info!(%address, "event gateway listening");
-    let mut registration =
-        registration.map(|registration| tokio::spawn(registration.run(shutdown.clone(), watcher)));
-    let _ = systemd::notify(
-        notify_socket.as_deref(),
-        &format!("READY=1\nSTATUS=event gateway on {address}"),
-    );
-    if let Some(interval) =
-        systemd::watchdog_interval(std::env::var("WATCHDOG_USEC").ok().as_deref())
-    {
+    let mut registration = registration.map(|registration| tokio::spawn(registration.run(shutdown.clone(), watching)));
+    let _ = systemd::notify(notify_socket.as_deref(), &format!("READY=1\nSTATUS=event gateway on {address}"));
+    if let Some(interval) = systemd::watchdog_interval(std::env::var("WATCHDOG_USEC").ok().as_deref()) {
         let socket = notify_socket.clone();
         let stopped = shutdown.clone();
         tokio::spawn(async move {
@@ -424,12 +379,7 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
 
     enum Stopped {
         Signal(std::io::Result<()>),
-        Gateway(
-            std::result::Result<
-                std::result::Result<(), bus_proxy_gateway::GatewayError>,
-                tokio::task::JoinError,
-            >,
-        ),
+        Gateway(std::result::Result<std::result::Result<(), bus_proxy_gateway::GatewayError>, tokio::task::JoinError>),
         Router(std::result::Result<(), tokio::task::JoinError>),
         Registration(std::result::Result<(), tokio::task::JoinError>),
     }
@@ -477,8 +427,7 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
     match stopped {
         Stopped::Signal(result) => {
             result?;
-            let (gateway, router) =
-                tokio::join!(join_shutdown(&mut gateway), join_shutdown(&mut routing));
+            let (gateway, router) = tokio::join!(join_shutdown(&mut gateway), join_shutdown(&mut routing));
             gateway??;
             router?;
         }
@@ -492,8 +441,7 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
             return Err("routing actor exited unexpectedly".into());
         }
         Stopped::Registration(result) => {
-            let (gateway, router) =
-                tokio::join!(join_shutdown(&mut gateway), join_shutdown(&mut routing));
+            let (gateway, router) = tokio::join!(join_shutdown(&mut gateway), join_shutdown(&mut routing));
             gateway??;
             router?;
             result?;
@@ -503,20 +451,16 @@ async fn run(args: Arguments, mut descriptors: HashMap<String, OwnedFd>) -> Resu
     Ok(())
 }
 
-async fn read_password(
-    file: Option<&PathBuf>,
-    credential: Option<&str>,
-    credential_directory: Option<std::ffi::OsString>,
-) -> Result<Option<String>> {
+async fn read_password(file: Option<&PathBuf>, credential: Option<&str>, credential_directory: Option<std::ffi::OsString>) -> Result<Option<String>> {
     let value = if let Some(file) = file {
         Some(tokio::fs::read_to_string(file).await?)
     } else if let Some(name) = credential {
         let path = credential_path(name, credential_directory.as_deref())?;
-        Some(tokio::fs::read_to_string(&path).await.map_err(
-            |error| -> Box<dyn Error + Send + Sync> {
-                format!("read credential {}: {error}", path.display()).into()
-            },
-        )?)
+        Some(
+            tokio::fs::read_to_string(&path)
+                .await
+                .map_err(|error| -> Box<dyn Error + Send + Sync> { format!("read credential {}: {error}", path.display()).into() })?,
+        )
     } else {
         match std::env::var("OPENCODE_SERVER_PASSWORD") {
             Ok(value) => Some(value),
@@ -540,18 +484,12 @@ async fn read_password(
 /// must be alphanumeric so a joined name cannot traverse out of the directory.
 fn valid_credential_name(name: &str) -> bool {
     let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphanumeric()) && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
 fn credential_path(name: &str, directory: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
     if !valid_credential_name(name) {
-        return Err(format!(
-            "credential name {name:?} must start with a letter or digit and contain only letters, digits, '.', '-', or '_'"
-        )
-        .into());
+        return Err(format!("credential name {name:?} must start with a letter or digit and contain only letters, digits, '.', '-', or '_'").into());
     }
     let directory = directory.filter(|value| !value.is_empty()).ok_or_else(|| {
         Box::<dyn Error + Send + Sync>::from(
@@ -587,8 +525,7 @@ async fn join_shutdown<T>(task: &mut JoinHandle<T>) -> Result<T> {
 async fn stop_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             _ = terminate.recv() => Ok(()),
@@ -603,40 +540,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_watch_default_does_not_require_a_service_file() {
+        // The clap default value is not an explicit value, so its requires
+        // rule stays dormant until --service-watch is actually supplied.
+        Arguments::try_parse_from(["opencode-bus-proxy"]).expect("default service-watch without a service file");
+    }
+
+    #[test]
+    fn explicit_service_watch_requires_a_service_file() {
+        let error = Arguments::try_parse_from(["opencode-bus-proxy", "--service-watch", "poll"])
+            .map(|_| ())
+            .expect_err("--service-watch without --service-file");
+        assert!(error.to_string().contains("--service-file"), "{error}");
+    }
+
+    #[test]
     fn credential_names_must_be_filename_safe() {
-        for name in [
-            "opencode-password",
-            "busproxy.password",
-            "cred_1",
-            "a",
-            "A9._-",
-        ] {
+        for name in ["opencode-password", "busproxy.password", "cred_1", "a", "A9._-"] {
             assert!(valid_credential_name(name), "{name}");
         }
-        for name in [
-            "",
-            ".",
-            "..",
-            "../escape",
-            "/absolute",
-            "a/b",
-            "a\\b",
-            "a b",
-            ".hidden",
-            "_reserved",
-            "café",
-        ] {
+        for name in ["", ".", "..", "../escape", "/absolute", "a/b", "a\\b", "a b", ".hidden", "_reserved", "café"] {
             assert!(!valid_credential_name(name), "{name}");
         }
     }
 
     #[test]
     fn credential_paths_require_directory_and_validated_name() {
-        let path = credential_path(
-            "opencode-password",
-            Some(std::ffi::OsStr::new("/run/creds")),
-        )
-        .expect("valid name and directory");
+        let path = credential_path("opencode-password", Some(std::ffi::OsStr::new("/run/creds"))).expect("valid name and directory");
         assert_eq!(path, PathBuf::from("/run/creds/opencode-password"));
         assert!(credential_path("..", Some(std::ffi::OsStr::new("/run"))).is_err());
         assert!(credential_path("ok", None).is_err());
@@ -646,18 +576,10 @@ mod tests {
     #[tokio::test]
     async fn credential_files_trim_trailing_newlines_like_password_files() {
         let directory = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            directory.path().join("opencode-password"),
-            "shared-secret\r\n",
-        )
-        .expect("write credential");
-        let value = read_password(
-            None,
-            Some("opencode-password"),
-            Some(directory.path().as_os_str().to_owned()),
-        )
-        .await
-        .expect("read password");
+        std::fs::write(directory.path().join("opencode-password"), "shared-secret\r\n").expect("write credential");
+        let value = read_password(None, Some("opencode-password"), Some(directory.path().as_os_str().to_owned()))
+            .await
+            .expect("read password");
         assert_eq!(value.as_deref(), Some("shared-secret"));
     }
 
@@ -665,38 +587,24 @@ mod tests {
     async fn empty_credential_yields_no_password() {
         let directory = tempfile::tempdir().expect("tempdir");
         std::fs::write(directory.path().join("empty"), "\n").expect("write credential");
-        let value = read_password(
-            None,
-            Some("empty"),
-            Some(directory.path().as_os_str().to_owned()),
-        )
-        .await
-        .expect("read password");
+        let value = read_password(None, Some("empty"), Some(directory.path().as_os_str().to_owned()))
+            .await
+            .expect("read password");
         assert_eq!(value, None);
     }
 
     #[tokio::test]
     async fn missing_credential_directory_is_an_actionable_error() {
-        let error = read_password(None, Some("opencode-password"), None)
-            .await
-            .expect_err("directory required");
-        assert!(
-            error.to_string().contains("$CREDENTIALS_DIRECTORY"),
-            "{}",
-            error
-        );
+        let error = read_password(None, Some("opencode-password"), None).await.expect_err("directory required");
+        assert!(error.to_string().contains("$CREDENTIALS_DIRECTORY"), "{}", error);
     }
 
     #[tokio::test]
     async fn missing_credential_file_names_the_path() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let error = read_password(
-            None,
-            Some("absent"),
-            Some(directory.path().as_os_str().to_owned()),
-        )
-        .await
-        .expect_err("file required");
+        let error = read_password(None, Some("absent"), Some(directory.path().as_os_str().to_owned()))
+            .await
+            .expect_err("file required");
         assert!(error.to_string().contains("absent"), "{error}");
     }
 }

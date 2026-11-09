@@ -1,4 +1,4 @@
-// Isolated native Promise/Effect discovery + real daemon + reused Effect watcher.
+// Isolated native Promise/Effect discovery + real daemon + native record watching.
 // No managed service, live state, database, model, or installed OpenCode is used.
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises"
@@ -53,18 +53,14 @@ async function waitFor(check: () => Promise<boolean>, message: string, timeout =
   throw new Error(message)
 }
 
-async function launch(mode: "cooperate" | "stomp", listen = "127.0.0.1:0", disabled = false, source = path.resolve(root, "../opencode-working")) {
-  const env = {
-    ...process.env, OPENCODE_SERVER_PASSWORD: password,
-    OPENCODE_WATCHER_BACKEND: "native", OPENCODE_FILEWATCHER_DISABLE: disabled ? "1" : "0", OPENCODE_DISABLE_FILEWATCHER: "0", RUST_LOG: "info",
-  }
+async function launch(mode: "cooperate" | "stomp", listen = "127.0.0.1:0", watch: "notify" | "poll" = "notify") {
+  const env = { ...process.env, OPENCODE_SERVER_PASSWORD: password, RUST_LOG: "info" }
   delete env.BUS_PROXY_PASSWORD_FILE
   delete env.BUS_PROXY_CREDENTIAL
   const child = Bun.spawn([
     process.env.BUS_PROXY_BINARY ?? path.join(root, "target/debug/opencode-bus-proxy"),
     "--upstream", origin.url.origin, "--listen", listen, "--service-file", file,
-    "--service-mode", mode, "--service-watch-helper", path.join(root, "script/service-watch.ts"),
-    "--service-watch-source", source, "--log-json",
+    "--service-mode", mode, "--service-watch", watch, "--log-json",
   ], { env, stdout: "pipe", stderr: "pipe" })
   const address = Promise.withResolvers<string>()
   const lines: string[] = []
@@ -133,7 +129,7 @@ try {
     await waitFor(async () => (await claimed()) && JSON.parse(await readFile(file, "utf8")).id === published.id, "stomp native atomic publication")
     await nativeClients(stomp.url)
   }
-  await waitFor(async () => stomp.lines.some((line) => line.includes("Effect discovery watcher ready")), "reused watcher readiness")
+  await waitFor(async () => stomp.lines.some((line) => line.includes("native discovery watcher ready")), "native watcher readiness")
   const before = (await stat(file)).mtimeMs
   await Bun.sleep(1300)
   assert.equal((await stat(file)).mtimeMs, before, "own writes must not churn")
@@ -154,18 +150,13 @@ try {
   await stomp.stop()
   active = undefined
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), restarted)
-  active = await launch("stomp", new URL(stomp.url).host, true)
-  await waitFor(claimed, "disabled watcher retains polling reconciliation")
-  await waitFor(async () => active!.lines.some((line) => line.includes("Effect discovery watcher disabled")), "watcher disable preference")
-  await active.stop()
-  active = undefined
-  active = await launch("stomp", new URL(stomp.url).host, false, path.join(temporary, "missing-source"))
-  await waitFor(claimed, "failed watcher retains polling reconciliation")
-  await waitFor(async () => active!.lines.some((line) => line.includes("Effect discovery watcher unavailable")), "watcher failure report")
+  active = await launch("stomp", new URL(stomp.url).host, "poll")
+  await waitFor(claimed, "polling override retains polling reconciliation")
+  await waitFor(async () => active!.lines.some((line) => line.includes("native discovery record watching disabled")), "poll override report")
   await active.stop()
   active = undefined
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), restarted)
-  console.log("ok: unchanged Promise/Effect native discovery, cooperative publisher, stomp, reused Effect watcher, restoration")
+  console.log("ok: unchanged Promise/Effect native discovery, cooperative publisher, stomp, native record watching, restoration")
 } finally {
   if (active) { active.child.kill("SIGTERM"); await active.child.exited }
   await origin.stop(true)

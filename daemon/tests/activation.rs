@@ -44,8 +44,7 @@ fn activated(listener: &TcpListener, socket: &std::path::Path) -> Command {
         .env_remove("BUS_PROXY_CREDENTIAL")
         .env_remove("BUS_PROXY_SERVICE_FILE")
         .env_remove("BUS_PROXY_SERVICE_URL")
-        .env_remove("BUS_PROXY_SERVICE_WATCH_HELPER")
-        .env_remove("BUS_PROXY_SERVICE_WATCH_SOURCE")
+        .env_remove("BUS_PROXY_SERVICE_WATCH")
         .env_remove("WATCHDOG_USEC")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -69,9 +68,7 @@ fn activated_host_reports_actual_address_without_reoffering_fdstore() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("notify");
     let receiver = UnixDatagram::bind(&socket).unwrap();
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    receiver.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let mut process = Process(activated(&listener, &socket).spawn().unwrap());
@@ -86,10 +83,7 @@ fn activated_host_reports_actual_address_without_reoffering_fdstore() {
     // host its next scheduling turn before exercising normal shutdown.
     std::thread::sleep(Duration::from_millis(50));
     // SAFETY: the child is still owned, and SIGTERM exercises normal shutdown.
-    assert_eq!(
-        unsafe { libc::kill(process.0.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
+    assert_eq!(unsafe { libc::kill(process.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let read = receiver.recv(&mut buffer).unwrap();
     assert_eq!(&buffer[..read], b"STOPPING=1");
     assert!(process.0.wait().unwrap().success());
@@ -100,18 +94,10 @@ fn activated_host_accepts_matching_listen_and_rejects_mismatch() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("notify");
     let receiver = UnixDatagram::bind(&socket).unwrap();
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    receiver.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let mut process = Process(
-        activated(&listener, &socket)
-            .arg("--listen")
-            .arg(address.to_string())
-            .spawn()
-            .unwrap(),
-    );
+    let mut process = Process(activated(&listener, &socket).arg("--listen").arg(address.to_string()).spawn().unwrap());
     let mut buffer = [0; 256];
     let read = receiver.recv(&mut buffer).unwrap();
     assert_eq!(
@@ -121,10 +107,7 @@ fn activated_host_accepts_matching_listen_and_rejects_mismatch() {
     );
     std::thread::sleep(Duration::from_millis(50));
     // SAFETY: the child is still owned, and SIGTERM exercises normal shutdown.
-    assert_eq!(
-        unsafe { libc::kill(process.0.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
+    assert_eq!(unsafe { libc::kill(process.0.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let read = receiver.recv(&mut buffer).unwrap();
     assert_eq!(&buffer[..read], b"STOPPING=1");
     assert!(process.0.wait().unwrap().success());
@@ -137,10 +120,7 @@ fn activated_host_accepts_matching_listen_and_rejects_mismatch() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("configured --listen does not match the inherited listener address")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("configured --listen does not match the inherited listener address"));
     assert_eq!(
         receiver.recv(&mut [0; 256]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock,
@@ -168,10 +148,7 @@ fn invalid_activation_descriptor_surfaces_before_listen_validation() {
     // Activation is captured before the async runtime exists, so a dead
     // descriptor fails the ownership probe immediately and cleanly instead of
     // letting runtime-owned descriptors claim fd 3 and abort on double-close.
-    assert!(
-        stderr.contains("activated descriptor is closed"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("activated descriptor is closed"), "{stderr}");
     assert!(
         !stderr.contains("does not match the inherited listener address"),
         "listen validation must not preempt the descriptor error: {stderr}"

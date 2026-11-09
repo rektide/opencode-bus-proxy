@@ -70,21 +70,13 @@ struct Contribution {
     token: String,
     #[serde(rename = "originUrl")]
     origin_url: String,
-    #[serde(
-        rename = "previousUrl",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "previousUrl", default, skip_serializing_if = "Option::is_none")]
     previous_url: Option<String>,
     #[serde(rename = "addedDiscovery", default)]
     added_discovery: bool,
     #[serde(rename = "addedProxy", default)]
     added_proxy: bool,
-    #[serde(
-        rename = "previousProxyPid",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "previousProxyPid", default, skip_serializing_if = "Option::is_none")]
     previous_proxy_pid: Option<u32>,
     #[serde(rename = "proxyEndpoint", default = "proxy_endpoint")]
     proxy_endpoint: String,
@@ -113,14 +105,7 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn new(
-        file: PathBuf,
-        config: &Origin<'_>,
-        advertised: Option<&str>,
-        address: SocketAddr,
-        mode: Mode,
-        metadata: bool,
-    ) -> Result<Self> {
+    pub fn new(file: PathBuf, config: &Origin<'_>, advertised: Option<&str>, address: SocketAddr, mode: Mode, metadata: bool) -> Result<Self> {
         if !file.is_absolute() {
             return Err("--service-file must be an absolute path".into());
         }
@@ -133,12 +118,7 @@ impl Registration {
         if upstream.scheme() != "http" || !local_host(&upstream) {
             return Err("--service-file requires a local HTTP upstream".into());
         }
-        let advertised = origin_url(
-            advertised
-                .map(str::to_owned)
-                .unwrap_or_else(|| listener_url(address))
-                .as_str(),
-        )?;
+        let advertised = origin_url(advertised.map(str::to_owned).unwrap_or_else(|| listener_url(address)).as_str())?;
         if advertised.scheme() != "http" || !local_host(&advertised) {
             return Err("--service-url must be a local HTTP origin".into());
         }
@@ -157,9 +137,8 @@ impl Registration {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(PathBuf::from(lock_name))?;
-        lock.try_lock().map_err(
-            |_| "another proxy holds this discovery contribution lock (or locking is unsupported)",
-        )?;
+        lock.try_lock()
+            .map_err(|_| "another proxy holds this discovery contribution lock (or locking is unsupported)")?;
         Ok(Self {
             file,
             upstream,
@@ -176,18 +155,15 @@ impl Registration {
         })
     }
 
-    pub async fn run(mut self, shutdown: CancellationToken, watcher: Option<watch::Options>) {
+    pub async fn run(mut self, shutdown: CancellationToken, watching: bool) {
         let (events, mut changes) = tokio::sync::mpsc::channel(8);
-        // Normal cancellation awaits helper cleanup below. If this contribution
-        // is aborted or panics, do not detach its watcher (and kill-on-drop child).
-        let watching = watcher.map(|options| {
-            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(watch::supervise(
-                options,
-                self.file.clone(),
-                events,
-                shutdown.clone(),
-            )))
-        });
+        // Normal cancellation awaits watcher cleanup below. If this contribution
+        // is aborted or panics, the watcher's forwarder observes the closed
+        // event receiver or cancelled token and exits without supervision.
+        let watching = watching.then(|| tokio_util::task::AbortOnDropHandle::new(tokio::spawn(watch::supervise(self.file.clone(), events, shutdown.clone()))));
+        if watching.is_none() {
+            tracing::info!("native discovery record watching disabled; polling once per second");
+        }
         let mut ticks = tokio::time::interval(POLL_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut failed = false;
@@ -202,14 +178,10 @@ impl Registration {
                     match event {
                         Some(watch::Event::Ready) => {
                             watch_ready = true;
-                            tracing::info!("Effect discovery watcher ready");
+                            tracing::info!("native discovery watcher ready");
                         },
                         Some(watch::Event::Change) => {},
                         Some(watch::Event::Failed) => watch_ready = false,
-                        Some(watch::Event::Disabled) => {
-                            watch_ready = false;
-                            tracing::info!("Effect discovery watcher disabled; using polling");
-                        },
                         None => { watch_ready = false; watch_open = false; },
                     }
                 },
@@ -251,11 +223,7 @@ impl Registration {
             }
             Err(error) => return Err(error.into()),
         };
-        if self
-            .owned
-            .as_ref()
-            .is_some_and(|owned| owned.bytes == bytes)
-        {
+        if self.owned.as_ref().is_some_and(|owned| owned.bytes == bytes) {
             return Ok(());
         }
         // A changed slot ceases to be ours, even if publication below is delayed
@@ -281,17 +249,12 @@ impl Registration {
             // Recover our token after a compatible edit or transient partial
             // save too. A foreign live contributor remains ineligible.
             if !ours || origin_url(&record.url).ok().as_ref() == Some(&self.advertised) {
-                record.url = marker
-                    .previous_url
-                    .as_ref()
-                    .unwrap_or(&marker.origin_url)
-                    .clone();
+                record.url = marker.previous_url.as_ref().unwrap_or(&marker.origin_url).clone();
             }
             recover_metadata(&mut record.extra, marker);
             record.contribution = None;
         }
-        let Some(origin_url_value) = candidate_origin(&record, &self.advertised, &self.upstream)
-        else {
+        let Some(origin_url_value) = candidate_origin(&record, &self.advertised, &self.upstream) else {
             return Ok(());
         };
         let Ok(origin) = origin_url(&origin_url_value) else {
@@ -354,11 +317,7 @@ impl Registration {
         let Some(version) = info.get("version").and_then(serde_json::Value::as_str) else {
             return false;
         };
-        if record
-            .version
-            .as_deref()
-            .is_some_and(|expected| expected != version)
-        {
+        if record.version.as_deref().is_some_and(|expected| expected != version) {
             return false;
         }
         self.get_json("/_bus/health").await.is_some()
@@ -368,10 +327,7 @@ impl Registration {
         let url = self.advertised.join(path).ok()?;
         let mut request = Request::get(url.as_str());
         if let Some(password) = &self.password {
-            request = request.header(
-                header::AUTHORIZATION,
-                format!("Basic {}", STANDARD.encode(format!("opencode:{password}"))),
-            );
+            request = request.header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(format!("opencode:{password}"))));
         }
         let request = request.body(Empty::<Bytes>::new()).ok()?;
         tokio::time::timeout(self.timeout, async {
@@ -379,11 +335,7 @@ impl Registration {
             if !response.status().is_success() {
                 return None;
             }
-            let bytes = Limited::new(response.into_body(), MAX_RECORD_BYTES as usize)
-                .collect()
-                .await
-                .ok()?
-                .to_bytes();
+            let bytes = Limited::new(response.into_body(), MAX_RECORD_BYTES as usize).collect().await.ok()?.to_bytes();
             serde_json::from_slice(&bytes).ok()
         })
         .await
@@ -411,10 +363,7 @@ fn candidate_origin(record: &Record, advertised: &Url, upstream: &Url) -> Option
         }
         let endpoints = discovery.get("endpoints")?.as_object()?;
         let service = endpoints.get("service")?;
-        if service
-            .get("pid")
-            .is_some_and(|pid| pid.as_u64() != Some(record.pid.into()))
-        {
+        if service.get("pid").is_some_and(|pid| pid.as_u64() != Some(record.pid.into())) {
             return None;
         }
         return service.get("url")?.as_str().map(str::to_owned);
@@ -440,10 +389,7 @@ fn enrich(record: &mut Record, advertised: &Url, marker: &mut Contribution) -> b
             }
         })
     });
-    let Some(endpoints) = discovery
-        .get_mut("endpoints")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    let Some(endpoints) = discovery.get_mut("endpoints").and_then(serde_json::Value::as_object_mut) else {
         return false;
     };
     if endpoints
@@ -474,10 +420,7 @@ fn enrich(record: &mut Record, advertised: &Url, marker: &mut Contribution) -> b
     {
         return false; // Do not steal another explicitly described proxy endpoint.
     }
-    marker.previous_proxy_pid = proxy
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok());
+    marker.previous_proxy_pid = proxy.get("pid").and_then(serde_json::Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
     if proxy.contains_key("pid") && marker.previous_proxy_pid.is_none() {
         return false;
     }
@@ -501,10 +444,7 @@ fn recover_metadata(extra: &mut BTreeMap<String, serde_json::Value>, marker: &Co
         endpoints.remove(&marker.proxy_endpoint);
         return;
     }
-    if let Some(proxy) = endpoints
-        .get_mut(&marker.proxy_endpoint)
-        .and_then(serde_json::Value::as_object_mut)
-    {
+    if let Some(proxy) = endpoints.get_mut(&marker.proxy_endpoint).and_then(serde_json::Value::as_object_mut) {
         match marker.previous_proxy_pid {
             Some(pid) => {
                 proxy.insert("pid".into(), pid.into());
@@ -540,8 +480,7 @@ fn host_ip(url: &Url) -> Option<IpAddr> {
 }
 
 fn local_host(url: &Url) -> bool {
-    url.host_str() == Some("localhost")
-        || host_ip(url).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    url.host_str() == Some("localhost") || host_ip(url).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {
@@ -572,16 +511,11 @@ fn process_alive(pid: u32) -> bool {
         return true;
     };
     // SAFETY: signal zero checks existence/permission without sending a signal.
-    unsafe {
-        libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
 }
 
 fn read_record(path: &Path) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("discovery record must be a regular file"));
     }

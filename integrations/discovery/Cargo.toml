@@ -19,6 +19,7 @@ clap.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+notify = { version = "8", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
