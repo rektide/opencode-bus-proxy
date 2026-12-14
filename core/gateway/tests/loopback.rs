@@ -1383,3 +1383,290 @@ async fn metrics_track_forwarded_traffic_stalls_cancellations_tunnels_and_redact
 
     harness.close().await;
 }
+
+#[tokio::test]
+async fn status_is_authenticated_cors_compatible_and_answers_200_while_source_is_down() {
+    let harness = Harness::with_source(Config::default(), None, None).await;
+
+    // Wait for at least one rejected source negotiation (missing OpenCode-Event-Scope header).
+    let mut failure_seen = false;
+    for _ in 0..100 {
+        let health_resp = harness
+            .client
+            .request(harness.request("GET", "/_bus/health", full(Bytes::new())))
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let health: serde_json::Value =
+            serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(health["ready"], false);
+        assert!(health["epoch"].is_null());
+        if health["source"]["last_failure_reason"] == "scope_version" {
+            assert!(health["source"]["failures_total"].as_u64().unwrap() >= 1);
+            assert!(health["source"]["last_failure_age_ms"].is_u64());
+            failure_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        failure_seen,
+        "expected scope_version failure in /_bus/health"
+    );
+
+    // /_bus/status requires authentication.
+    let mut unauthorized = harness.request("GET", "/_bus/status", full(Bytes::new()));
+    unauthorized.headers_mut().remove("authorization");
+    assert_eq!(
+        harness.client.request(unauthorized).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Authenticated /_bus/status always returns 200 (even while source is disconnected) and honors CORS.
+    let mut status_req = harness.request("GET", "/_bus/status", full(Bytes::new()));
+    status_req
+        .headers_mut()
+        .insert("origin", "http://localhost:1".parse().unwrap());
+    let status_resp = harness.client.request(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        status_resp.headers()["access-control-allow-origin"],
+        "http://localhost:1"
+    );
+    let status: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(status["ready"], false);
+    assert!(status["epoch"].is_null());
+    assert!(status["uptime_ms"].is_u64());
+    assert_eq!(status["source"]["last_failure_reason"], "scope_version");
+    assert!(
+        status["source"]["failures_by_reason"]["scope_version"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn status_and_health_track_freshness_stalls_cancellations_and_redact_sensitive_metadata() {
+    let mut harness = Harness::new().await;
+    let source = harness.sources.recv().await.unwrap();
+    harness.ready().await;
+
+    // Exercise source freshness and client SSE delivery.
+    let mut feed = harness.feed(false).await;
+    assert_eq!(feed.next().await.unwrap()["type"], "server.connected");
+    source
+        .send(event("broadcast", None, "telemetry-check"))
+        .await
+        .unwrap();
+    assert_eq!(feed.next().await.unwrap()["id"], "telemetry-check");
+
+    // Forwarded 4xx (rpc) and 2xx (provider) traffic.
+    let rpc_resp = harness
+        .client
+        .request(harness.request(
+            "POST",
+            "/api/rpc/secret-plugin/call?secret_param=topsecret",
+            full("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp.status(), StatusCode::BAD_REQUEST);
+    rpc_resp.into_body().collect().await.unwrap();
+
+    let prov_resp = harness
+        .client
+        .request(harness.request("GET", "/api/provider", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(prov_resp.status(), StatusCode::ACCEPTED);
+    prov_resp.into_body().collect().await.unwrap();
+
+    // Start a stalled forwarded session prompt so we can inspect in-flight state and cancel it.
+    let address = harness.base.strip_prefix("http://").unwrap();
+    let mut stalled_socket = TcpStream::connect(address).await.unwrap();
+    stalled_socket
+        .write_all(
+            format!(
+                "POST /api/session/ses_secret_hung/prompt?token=topsecret HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                STANDARD.encode("opencode:secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(harness.probes.recv().await, Some("prompt-stalled"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Inspect enriched /_bus/health.
+    let health_resp = harness
+        .client
+        .request(harness.request("GET", "/_bus/health", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_raw = String::from_utf8(
+        health_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let health: serde_json::Value = serde_json::from_str(&health_raw).unwrap();
+    assert_eq!(health["ready"], true);
+    assert!(health["epoch"].as_str().unwrap().starts_with("evt_"));
+    assert!(health["uptime_ms"].is_u64());
+    assert!(health["source"]["epoch_age_ms"].is_u64());
+    assert!(health["source"]["last_bytes_age_ms"].is_u64());
+    assert!(health["source"]["last_frame_age_ms"].is_u64());
+    assert_eq!(health["forward"]["in_flight"], 1);
+    assert!(health["forward"]["oldest_in_flight_ms"].as_u64().unwrap() >= 10);
+
+    // Inspect /_bus/status.
+    let status_resp = harness
+        .client
+        .request(harness.request("GET", "/_bus/status", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_raw = String::from_utf8(
+        status_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+    assert_eq!(status["ready"], true);
+    assert_eq!(status["source"]["frames_total"], 1);
+    assert!(status["source"]["bytes_total"].as_u64().unwrap() > 0);
+    assert!(status["clients"]["frames_written_total"].as_u64().unwrap() >= 2);
+    assert!(status["clients"]["bytes_written_total"].as_u64().unwrap() > 0);
+    assert_eq!(status["forward"]["requests_total"], 3);
+    assert_eq!(status["forward"]["in_flight"], 1);
+    assert!(status["forward"]["oldest_in_flight_ms"].as_u64().unwrap() >= 10);
+    assert_eq!(
+        status["forward"]["in_flight_by_category"]["session"]["count"],
+        1
+    );
+    assert_eq!(
+        status["forward"]["in_flight_by_category"]["session"]["methods"]["POST"],
+        1
+    );
+    assert_eq!(status["forward"]["status_classes"]["2xx"], 1);
+    assert_eq!(status["forward"]["status_classes"]["4xx"], 1);
+    assert_eq!(status["forward"]["by_category"]["rpc"]["requests"], 1);
+    assert_eq!(status["forward"]["by_category"]["rpc"]["status_4xx"], 1);
+    assert_eq!(status["forward"]["by_category"]["rpc"]["last_status"], 400);
+    assert!(status["forward"]["by_category"]["rpc"]["last_activity_age_ms"].is_u64());
+    assert_eq!(
+        status["forward"]["by_category"]["provider"]["status_2xx"],
+        1
+    );
+    assert_eq!(status["forward"]["by_category"]["session"]["in_flight"], 1);
+    assert!(status["router"]["gauges"].is_object());
+    assert!(status["router"]["counters"].is_object());
+
+    // Inspect /_bus/metrics alongside /_bus/health and /_bus/status for redaction parity.
+    let metrics_raw = String::from_utf8(
+        harness
+            .client
+            .request(harness.request("GET", "/_bus/metrics", full(Bytes::new())))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+
+    for body in [&health_raw, &status_raw, &metrics_raw] {
+        for sensitive in [
+            "secret-plugin",
+            "secret_param",
+            "topsecret",
+            "ses_secret_hung",
+            "telemetry-check",
+            &STANDARD.encode("opencode:secret"),
+        ] {
+            assert!(!body.contains(sensitive), "leaked {sensitive} in {body}");
+        }
+    }
+
+    // Drop the stalled client mid-request and verify cancellation is reflected in /_bus/status.
+    drop(stalled_socket);
+    let mut cancelled_observed = false;
+    for _ in 0..100 {
+        let resp = harness
+            .client
+            .request(harness.request("GET", "/_bus/status", full(Bytes::new())))
+            .await
+            .unwrap();
+        let val: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        if val["forward"]["in_flight"] == 0
+            && val["forward"]["errors"]["client_cancelled"] == 1
+            && val["forward"]["by_category"]["session"]["cancelled"] == 1
+            && val["forward"]["last_error_age_ms"].is_u64()
+        {
+            cancelled_observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cancelled_observed,
+        "client cancellation was not recorded in /_bus/status"
+    );
+
+    // Trigger an upstream EOF on the event source and verify last_failure_reason in /_bus/status.
+    drop(source);
+    assert!(feed.aborted().await);
+    let _next_source = harness.sources.recv().await.unwrap();
+    harness.ready().await;
+
+    let status_after: serde_json::Value = serde_json::from_slice(
+        &harness
+            .client
+            .request(harness.request("GET", "/_bus/status", full(Bytes::new())))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert!(status_after["source"]["failures_total"].as_u64().unwrap() >= 1);
+    assert_eq!(status_after["source"]["last_failure_reason"], "eof");
+    assert!(
+        status_after["source"]["failures_by_reason"]["eof"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        status_after["clients"]["disconnects_by_reason"]["retired"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    drop(feed);
+    harness.close().await;
+}

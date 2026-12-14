@@ -55,6 +55,8 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
 #[derive(Clone, Copy)]
 struct InFlightEntry {
     started_ms: u64,
+    category: &'static str,
+    method: &'static str,
 }
 
 #[derive(Default, Clone)]
@@ -66,6 +68,10 @@ struct CategoryStats {
     status_5xx: u64,
     errors: u64,
     cancelled: u64,
+    duration_ms_total: u64,
+    duration_ms_max: u64,
+    last_status: Option<u16>,
+    last_activity_ms: u64,
 }
 
 pub(crate) struct Metrics {
@@ -81,6 +87,7 @@ pub(crate) struct Metrics {
     source_last_bytes_ms: AtomicU64,
     source_last_frame_ms: AtomicU64,
     source_last_failure_ms: AtomicU64,
+    source_last_failure_reason: Mutex<Option<&'static str>>,
     source_failures_by_reason: Mutex<BTreeMap<&'static str, u64>>,
 
     // Downstream SSE client delivery telemetry
@@ -107,6 +114,9 @@ pub(crate) struct Metrics {
     forward_errors_client_cancelled: AtomicU64,
     forward_headers_duration_ms_total: AtomicU64,
     forward_headers_duration_ms_max: AtomicU64,
+    forward_last_request_ms: AtomicU64,
+    forward_last_response_ms: AtomicU64,
+    forward_last_error_ms: AtomicU64,
     forward_tunnels_active: AtomicU64,
     forward_tunnels_total: AtomicU64,
     forward_tunnels_failed: AtomicU64,
@@ -125,6 +135,7 @@ impl Default for Metrics {
             source_last_bytes_ms: AtomicU64::new(0),
             source_last_frame_ms: AtomicU64::new(0),
             source_last_failure_ms: AtomicU64::new(0),
+            source_last_failure_reason: Mutex::new(None),
             source_failures_by_reason: Mutex::new(BTreeMap::new()),
             client_frames_written: AtomicU64::new(0),
             client_bytes_written: AtomicU64::new(0),
@@ -147,6 +158,9 @@ impl Default for Metrics {
             forward_errors_client_cancelled: AtomicU64::new(0),
             forward_headers_duration_ms_total: AtomicU64::new(0),
             forward_headers_duration_ms_max: AtomicU64::new(0),
+            forward_last_request_ms: AtomicU64::new(0),
+            forward_last_response_ms: AtomicU64::new(0),
+            forward_last_error_ms: AtomicU64::new(0),
             forward_tunnels_active: AtomicU64::new(0),
             forward_tunnels_total: AtomicU64::new(0),
             forward_tunnels_failed: AtomicU64::new(0),
@@ -202,6 +216,7 @@ impl Metrics {
         self.failures.fetch_add(1, Ordering::Relaxed);
         self.source_last_failure_ms
             .store(monotonic_ms().max(1), Ordering::Relaxed);
+        *self.source_last_failure_reason.lock().unwrap() = Some(reason);
         *self
             .source_failures_by_reason
             .lock()
@@ -242,18 +257,25 @@ impl Metrics {
         shutdown: CancellationToken,
     ) -> ForwardGuard {
         let now = monotonic_ms();
+        let stamp = now.max(1);
         let id = self.forward_next_id.fetch_add(1, Ordering::Relaxed);
         self.forward_requests.fetch_add(1, Ordering::Relaxed);
         self.forward_in_flight.fetch_add(1, Ordering::Relaxed);
-        self.in_flight
-            .lock()
-            .unwrap()
-            .insert(id, InFlightEntry { started_ms: now });
+        self.forward_last_request_ms.store(stamp, Ordering::Relaxed);
+        self.in_flight.lock().unwrap().insert(
+            id,
+            InFlightEntry {
+                started_ms: now,
+                category,
+                method,
+            },
+        );
         {
             let mut categories = self.categories.lock().unwrap();
             let entry = categories.entry(category).or_default();
             entry.requests += 1;
             entry.in_flight += 1;
+            entry.last_activity_ms = stamp;
         }
         ForwardGuard {
             metrics: Arc::clone(self),
@@ -287,6 +309,168 @@ impl Metrics {
             .map(|entry| now.saturating_sub(entry.started_ms))
             .max()
             .unwrap_or(0)
+    }
+
+    /// JSON summary for `/_bus/health` (preserves `ready: bool` at top level).
+    pub(crate) fn health_json(&self, router_snapshot: &serde_json::Value) -> serde_json::Value {
+        let now = monotonic_ms();
+        let epoch = router_snapshot["epoch"].as_str();
+        let ready = epoch.is_some();
+        let epoch_started = self.source_epoch_started_ms.load(Ordering::Relaxed);
+        let last_bytes = self.source_last_bytes_ms.load(Ordering::Relaxed);
+        let last_frame = self.source_last_frame_ms.load(Ordering::Relaxed);
+        let last_failure = self.source_last_failure_ms.load(Ordering::Relaxed);
+        let last_failure_reason = *self.source_last_failure_reason.lock().unwrap();
+        serde_json::json!({
+            "ready": ready,
+            "epoch": epoch,
+            "uptime_ms": now.saturating_sub(self.started_at_ms),
+            "source": {
+                "epoch_age_ms": age_opt(now, epoch_started),
+                "last_bytes_age_ms": age_opt(now, last_bytes),
+                "last_frame_age_ms": age_opt(now, last_frame),
+                "failures_total": self.failures.load(Ordering::Relaxed),
+                "last_failure_reason": last_failure_reason,
+                "last_failure_age_ms": age_opt(now, last_failure),
+            },
+            "forward": {
+                "in_flight": self.forward_in_flight.load(Ordering::Relaxed),
+                "oldest_in_flight_ms": self.oldest_in_flight_ms(now),
+                "tunnels_active": self.forward_tunnels_active.load(Ordering::Relaxed),
+            },
+        })
+    }
+
+    /// Comprehensive bounded JSON snapshot for `/_bus/status`.
+    pub(crate) fn status_json(&self, router_snapshot: &serde_json::Value) -> serde_json::Value {
+        let now = monotonic_ms();
+        let epoch = router_snapshot["epoch"].as_str();
+        let ready = epoch.is_some();
+
+        let failures_by_reason = self.source_failures_by_reason.lock().unwrap().clone();
+        let last_failure_reason = *self.source_last_failure_reason.lock().unwrap();
+        let client_disconnects = self.client_disconnects.lock().unwrap().clone();
+
+        let (oldest_in_flight_ms, in_flight_by_category) = {
+            let map = self.in_flight.lock().unwrap();
+            let mut oldest = 0u64;
+            let mut by_cat: BTreeMap<&'static str, (u64, u64, BTreeMap<&'static str, u64>)> =
+                BTreeMap::new();
+            for entry in map.values() {
+                let age = now.saturating_sub(entry.started_ms);
+                if age > oldest {
+                    oldest = age;
+                }
+                let slot = by_cat
+                    .entry(entry.category)
+                    .or_insert_with(|| (0, 0, BTreeMap::new()));
+                slot.0 += 1;
+                if age > slot.1 {
+                    slot.1 = age;
+                }
+                *slot.2.entry(entry.method).or_insert(0) += 1;
+            }
+            let summary: BTreeMap<&'static str, serde_json::Value> = by_cat
+                .into_iter()
+                .map(|(cat, (count, oldest_ms, methods))| {
+                    (
+                        cat,
+                        serde_json::json!({
+                            "count": count,
+                            "oldest_ms": oldest_ms,
+                            "methods": methods,
+                        }),
+                    )
+                })
+                .collect();
+            (oldest, summary)
+        };
+
+        let by_category: BTreeMap<&'static str, serde_json::Value> = {
+            let categories = self.categories.lock().unwrap();
+            categories
+                .iter()
+                .map(|(&name, stats)| {
+                    (
+                        name,
+                        serde_json::json!({
+                            "requests": stats.requests,
+                            "in_flight": stats.in_flight,
+                            "status_2xx": stats.status_2xx,
+                            "status_4xx": stats.status_4xx,
+                            "status_5xx": stats.status_5xx,
+                            "errors": stats.errors,
+                            "cancelled": stats.cancelled,
+                            "duration_ms_total": stats.duration_ms_total,
+                            "duration_ms_max": stats.duration_ms_max,
+                            "last_status": stats.last_status,
+                            "last_activity_age_ms": age_opt(now, stats.last_activity_ms),
+                        }),
+                    )
+                })
+                .collect()
+        };
+
+        serde_json::json!({
+            "ready": ready,
+            "epoch": epoch,
+            "uptime_ms": now.saturating_sub(self.started_at_ms),
+            "source": {
+                "frames_total": self.frames.load(Ordering::Relaxed),
+                "bytes_total": self.bytes.load(Ordering::Relaxed),
+                "failures_total": self.failures.load(Ordering::Relaxed),
+                "epoch_age_ms": age_opt(now, self.source_epoch_started_ms.load(Ordering::Relaxed)),
+                "last_bytes_age_ms": age_opt(now, self.source_last_bytes_ms.load(Ordering::Relaxed)),
+                "last_frame_age_ms": age_opt(now, self.source_last_frame_ms.load(Ordering::Relaxed)),
+                "last_failure_reason": last_failure_reason,
+                "last_failure_age_ms": age_opt(now, self.source_last_failure_ms.load(Ordering::Relaxed)),
+                "failures_by_reason": failures_by_reason,
+            },
+            "clients": {
+                "frames_written_total": self.client_frames_written.load(Ordering::Relaxed),
+                "bytes_written_total": self.client_bytes_written.load(Ordering::Relaxed),
+                "heartbeats_total": self.client_heartbeats_sent.load(Ordering::Relaxed),
+                "disconnects_by_reason": client_disconnects,
+            },
+            "router": {
+                "queue_frame_target": router_snapshot["queue_frame_target"],
+                "gauges": router_snapshot["gauges"],
+                "counters": router_snapshot["counters"],
+            },
+            "forward": {
+                "requests_total": self.forward_requests.load(Ordering::Relaxed),
+                "in_flight": self.forward_in_flight.load(Ordering::Relaxed),
+                "oldest_in_flight_ms": oldest_in_flight_ms,
+                "in_flight_by_category": in_flight_by_category,
+                "status_classes": {
+                    "1xx": self.forward_status_1xx.load(Ordering::Relaxed),
+                    "2xx": self.forward_status_2xx.load(Ordering::Relaxed),
+                    "3xx": self.forward_status_3xx.load(Ordering::Relaxed),
+                    "4xx": self.forward_status_4xx.load(Ordering::Relaxed),
+                    "5xx": self.forward_status_5xx.load(Ordering::Relaxed),
+                },
+                "errors": {
+                    "bad_gateway": self.forward_errors_bad_gateway.load(Ordering::Relaxed),
+                    "gateway_timeout": self.forward_errors_gateway_timeout.load(Ordering::Relaxed),
+                    "stopping": self.forward_errors_stopping.load(Ordering::Relaxed),
+                    "handover_paused": self.forward_errors_handover_paused.load(Ordering::Relaxed),
+                    "bad_request": self.forward_errors_bad_request.load(Ordering::Relaxed),
+                    "method_not_allowed": self.forward_errors_method_not_allowed.load(Ordering::Relaxed),
+                    "client_cancelled": self.forward_errors_client_cancelled.load(Ordering::Relaxed),
+                },
+                "headers_duration_ms_total": self.forward_headers_duration_ms_total.load(Ordering::Relaxed),
+                "headers_duration_ms_max": self.forward_headers_duration_ms_max.load(Ordering::Relaxed),
+                "last_request_age_ms": age_opt(now, self.forward_last_request_ms.load(Ordering::Relaxed)),
+                "last_response_age_ms": age_opt(now, self.forward_last_response_ms.load(Ordering::Relaxed)),
+                "last_error_age_ms": age_opt(now, self.forward_last_error_ms.load(Ordering::Relaxed)),
+                "tunnels": {
+                    "active": self.forward_tunnels_active.load(Ordering::Relaxed),
+                    "total": self.forward_tunnels_total.load(Ordering::Relaxed),
+                    "failed": self.forward_tunnels_failed.load(Ordering::Relaxed),
+                },
+                "by_category": by_category,
+            },
+        })
     }
 
     /// Append gateway-owned Prometheus 0.0.4 metrics (existing names preserved verbatim).
@@ -538,11 +722,15 @@ impl ForwardGuard {
     pub(crate) fn finish_response(mut self, status: StatusCode) {
         self.finished = true;
         let now = monotonic_ms();
+        let stamp = now.max(1);
         let duration_ms = now.saturating_sub(self.started_ms);
         self.metrics.in_flight.lock().unwrap().remove(&self.id);
         self.metrics
             .forward_in_flight
             .fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .forward_last_response_ms
+            .store(stamp, Ordering::Relaxed);
         self.metrics
             .forward_headers_duration_ms_total
             .fetch_add(duration_ms, Ordering::Relaxed);
@@ -568,10 +756,14 @@ impl ForwardGuard {
                 .metrics
                 .forward_status_4xx
                 .fetch_add(1, Ordering::Relaxed),
-            500..=599 => self
-                .metrics
-                .forward_status_5xx
-                .fetch_add(1, Ordering::Relaxed),
+            500..=599 => {
+                self.metrics
+                    .forward_last_error_ms
+                    .store(stamp, Ordering::Relaxed);
+                self.metrics
+                    .forward_status_5xx
+                    .fetch_add(1, Ordering::Relaxed)
+            }
             _ => 0,
         };
 
@@ -579,6 +771,10 @@ impl ForwardGuard {
             let mut categories = self.metrics.categories.lock().unwrap();
             let entry = categories.entry(self.category).or_default();
             entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.duration_ms_total = entry.duration_ms_total.saturating_add(duration_ms);
+            entry.duration_ms_max = entry.duration_ms_max.max(duration_ms);
+            entry.last_status = Some(code);
+            entry.last_activity_ms = stamp;
             match code {
                 200..=299 => entry.status_2xx += 1,
                 400..=499 => entry.status_4xx += 1,
@@ -605,11 +801,15 @@ impl ForwardGuard {
     pub(crate) fn finish_error(mut self, kind: ForwardErrorKind, status: StatusCode) {
         self.finished = true;
         let now = monotonic_ms();
+        let stamp = now.max(1);
         let duration_ms = now.saturating_sub(self.started_ms);
         self.metrics.in_flight.lock().unwrap().remove(&self.id);
         self.metrics
             .forward_in_flight
             .fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .forward_last_error_ms
+            .store(stamp, Ordering::Relaxed);
         self.metrics
             .forward_headers_duration_ms_total
             .fetch_add(duration_ms, Ordering::Relaxed);
@@ -646,6 +846,10 @@ impl ForwardGuard {
             let entry = categories.entry(self.category).or_default();
             entry.in_flight = entry.in_flight.saturating_sub(1);
             entry.errors += 1;
+            entry.duration_ms_total = entry.duration_ms_total.saturating_add(duration_ms);
+            entry.duration_ms_max = entry.duration_ms_max.max(duration_ms);
+            entry.last_status = Some(code);
+            entry.last_activity_ms = stamp;
         }
 
         let reason = kind.as_str();
@@ -675,6 +879,7 @@ impl Drop for ForwardGuard {
             return;
         }
         let now = monotonic_ms();
+        let stamp = now.max(1);
         let duration_ms = now.saturating_sub(self.started_ms);
         self.metrics.in_flight.lock().unwrap().remove(&self.id);
         self.metrics
@@ -696,28 +901,43 @@ impl Drop for ForwardGuard {
                 let entry = categories.entry(self.category).or_default();
                 entry.in_flight = entry.in_flight.saturating_sub(1);
                 entry.errors += 1;
+                entry.duration_ms_total = entry.duration_ms_total.saturating_add(duration_ms);
+                entry.duration_ms_max = entry.duration_ms_max.max(duration_ms);
+                entry.last_activity_ms = stamp;
             }
             "handover_paused"
         } else if self.shutdown.is_cancelled() {
             self.metrics
                 .forward_errors_stopping
                 .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .forward_last_error_ms
+                .store(stamp, Ordering::Relaxed);
             {
                 let mut categories = self.metrics.categories.lock().unwrap();
                 let entry = categories.entry(self.category).or_default();
                 entry.in_flight = entry.in_flight.saturating_sub(1);
                 entry.errors += 1;
+                entry.duration_ms_total = entry.duration_ms_total.saturating_add(duration_ms);
+                entry.duration_ms_max = entry.duration_ms_max.max(duration_ms);
+                entry.last_activity_ms = stamp;
             }
             "stopping"
         } else {
             self.metrics
                 .forward_errors_client_cancelled
                 .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .forward_last_error_ms
+                .store(stamp, Ordering::Relaxed);
             {
                 let mut categories = self.metrics.categories.lock().unwrap();
                 let entry = categories.entry(self.category).or_default();
                 entry.in_flight = entry.in_flight.saturating_sub(1);
                 entry.cancelled += 1;
+                entry.duration_ms_total = entry.duration_ms_total.saturating_add(duration_ms);
+                entry.duration_ms_max = entry.duration_ms_max.max(duration_ms);
+                entry.last_activity_ms = stamp;
             }
             "client_cancelled"
         };

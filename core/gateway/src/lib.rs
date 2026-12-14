@@ -447,6 +447,7 @@ fn route_category(path: &str) -> &'static str {
         "/api/event" => "legacy_feed",
         "/api/experimental/event" => "controlled_feed",
         "/_bus/health" => "health",
+        "/_bus/status" => "status",
         "/_bus/subscriptions" => "subscriptions",
         "/_bus/metrics" => "metrics",
         _ if control_id(path).is_some() => "interests",
@@ -642,8 +643,9 @@ async fn handle(mut request: Request<Incoming>, state: Arc<State>) -> Response<B
                             } else {
                                 StatusCode::SERVICE_UNAVAILABLE
                             },
-                            serde_json::json!({"ready":value["epoch"].is_string()}),
+                            state.metrics.health_json(&value),
                         ),
+                        "/_bus/status" => json(StatusCode::OK, state.metrics.status_json(&value)),
                         "/_bus/subscriptions" => json(StatusCode::OK, value),
                         "/_bus/queue" => json(
                             StatusCode::OK,
