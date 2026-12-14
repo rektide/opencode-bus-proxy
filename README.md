@@ -120,13 +120,14 @@ filtering are described in [OTLP configuration](doc/event-multiplexer/operations
 
 Authenticated endpoints:
 
-| Path                  | What it answers                                                                                           |
-| --------------------- | --------------------------------------------------------------------------------------------------------- |
-| `/_bus/health`        | Is the source ready? Returns 503 while disconnected.                                                      |
-| `/_bus/subscriptions` | Which live subscriptions are legacy/pending/active, which Sessions they follow, and their queue pressure. |
-| `/_bus/metrics`       | Prometheus counters and gauges for source traffic and routing admissions.                                 |
-| `/_bus/handover`      | Transfer capabilities, connection/subscription ownership, and last preparation progress.                  |
-| `/_bus/queue`        | GET selected waiting-frame target; authenticated PUT `{"frames":0}` (or another u32) changes it live.       |
+| Path                  | What it answers                                                                                                                                                                     |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/_bus/health`        | Source readiness (`ready`, 503 while disconnected), uptime, source freshness/last failure, and active forward-stall summary.                                                        |
+| `/_bus/status`        | Bounded JSON snapshot (always 200): source freshness and failure reasons, client SSE delivery, router state, and forwarded HTTP/tunnel traffic (in-flight ages, errors, categories). |
+| `/_bus/subscriptions` | Which live subscriptions are legacy/pending/active, which Sessions they follow, and their queue pressure.                                                                           |
+| `/_bus/metrics`       | Prometheus counters and gauges for source traffic/freshness/failure reasons, client SSE delivery, router admissions, and forwarded HTTP/tunnel traffic.                              |
+| `/_bus/handover`      | Transfer capabilities, connection/subscription ownership, and last preparation progress.                                                                                            |
+| `/_bus/queue`         | GET selected waiting-frame target; authenticated PUT `{"frames":0}` (or another u32) changes it live.                                                                               |
 
 Source failure aborts downstream SSE responses with a transport error and
 invalidates subscription IDs; it does not report successful stream completion.

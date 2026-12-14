@@ -14,9 +14,10 @@ are forwarded with their entire JSON data unchanged (SSE physical line endings
 are normalized by the decoder). The protocol crate makes local session-streaming
 classification decisions; no payload Session inference or private wrapper exists.
 The controlled GET/PUT routes, native auth/error bodies, CORS, bounded queues,
-connection budget, cancellation and redacted source/request/subscription spans
-retain their existing contracts. Comments provide downstream heartbeats without
-concealing upstream idle failure.
+connection budget, cancellation, bounded `/_bus/{health,status,metrics}`
+telemetry, and redacted source/request/subscription spans retain their
+contracts. Comments provide downstream heartbeats without concealing upstream
+idle failure.
 
 All other API/upgrade paths are forwarded to the configured origin, including the
 removed `/api/experimental/event/source` path and encoded aliases. The gateway no

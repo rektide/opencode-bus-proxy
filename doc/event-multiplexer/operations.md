@@ -602,10 +602,21 @@ or query strings. There is no per-recipient tracing span in the token hot path.
 
 The protected `/_bus/subscriptions` snapshot is the answer to “who is listening
 to what?” It exposes process-local subscription identity, mode, active state,
-Session membership, and backlog. Metrics use bounded names, not Session-ID labels.
-Admissions/bytes are queue acceptance measurements, not confirmed client receipt.
+Session membership, and backlog. The protected `/_bus/status` endpoint returns a
+bounded JSON diagnostic snapshot (HTTP 200 even while the source is
+disconnected) covering process uptime, source freshness and failure reasons,
+downstream SSE delivery counters and disconnect reasons, router gauges/counters,
+and forwarded HTTP/tunnel traffic (in-flight counts/ages by fixed category and
+method, status classes, proxy error/cancellation counts, and per-category
+latency/status summaries). Metrics at `/_bus/metrics` expose the corresponding
+Prometheus series using bounded names and fixed category/reason labels, never
+raw paths, query strings, credentials, or Session-ID labels. Router
+admissions/bytes are queue acceptance measurements; client delivery counters
+measure SSE payload frames/bytes written downstream.
 
-`/_bus/health` is source readiness, not origin process health. The origin's
+`/_bus/health` is source readiness (HTTP 200 when ready, 503 while
+disconnected), not origin process health, and also summarizes uptime, source
+freshness/last failure, and active forwarded request/tunnel stalls. The origin's
 `/api/info` remains a forwarded API request. A successful listener startup log does
 not by itself mean the source negotiated successfully.
 
