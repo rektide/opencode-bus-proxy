@@ -2,7 +2,7 @@
 //! and guards until commit or resume; the private image never substitutes a
 //! sampled inspection for exact transport state.
 use crate::{
-    Config, GatewayError, Metrics, State, source_owner,
+    Config, GatewayError, State, source_owner,
     transport::{self, ClientOwner, Framing, SourceOwner},
 };
 use bus_proxy_protocol::{DecoderImage, SseDecoder};
@@ -719,11 +719,7 @@ fn renewed(old: &State) -> Arc<State> {
         tasks: TaskTracker::new(),
         pause: CancellationToken::new(),
         source_ready: std::sync::atomic::AtomicBool::new(old.source_ready.load(Ordering::Acquire)),
-        metrics: Metrics {
-            frames: old.metrics.frames.load(Ordering::Relaxed).into(),
-            bytes: old.metrics.bytes.load(Ordering::Relaxed).into(),
-            failures: old.metrics.failures.load(Ordering::Relaxed).into(),
-        },
+        metrics: old.metrics.clone(),
         registry: old.registry.clone(),
     })
 }

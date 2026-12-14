@@ -1,6 +1,7 @@
 //! Same-origin HTTP gateway and sole routed-event source owner.
 mod auth;
 pub mod handover;
+mod telemetry;
 mod transport;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -21,12 +22,10 @@ use hyper_util::{
 };
 use std::{
     convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+use telemetry::{Metrics, method_category};
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -110,12 +109,6 @@ pub enum GatewayError {
     #[error("source supervisor failed")]
     SourceTask(#[source] tokio::task::JoinError),
 }
-#[derive(Default)]
-struct Metrics {
-    frames: AtomicU64,
-    bytes: AtomicU64,
-    failures: AtomicU64,
-}
 struct State {
     config: Config,
     base: String,
@@ -123,7 +116,7 @@ struct State {
     router: Router,
     shutdown: CancellationToken,
     tasks: TaskTracker,
-    metrics: Metrics,
+    metrics: Arc<Metrics>,
     pause: CancellationToken,
     source_ready: std::sync::atomic::AtomicBool,
     registry: handover::Registry,
@@ -227,7 +220,7 @@ pub async fn serve_with_handover(
         router,
         shutdown: stop.clone(),
         tasks: TaskTracker::new(),
-        metrics: Metrics::default(),
+        metrics: Arc::new(Metrics::default()),
         pause: CancellationToken::new(),
         source_ready: std::sync::atomic::AtomicBool::new(false),
         registry: handover::Registry::default(),
@@ -444,20 +437,6 @@ async fn source_connection(state: &State, epoch: &mut Option<String>) -> Result<
     }
 }
 
-fn method_category(method: &Method) -> &'static str {
-    match *method {
-        Method::GET => "GET",
-        Method::PUT => "PUT",
-        Method::POST => "POST",
-        Method::PATCH => "PATCH",
-        Method::DELETE => "DELETE",
-        Method::HEAD => "HEAD",
-        Method::OPTIONS => "OPTIONS",
-        Method::CONNECT => "CONNECT",
-        Method::TRACE => "TRACE",
-        _ => "OTHER",
-    }
-}
 fn route_category(path: &str) -> &'static str {
     match path {
         "/api/event" => "legacy_feed",
