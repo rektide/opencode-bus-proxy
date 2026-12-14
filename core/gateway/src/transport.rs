@@ -39,6 +39,8 @@ pub(crate) struct ClientOwner {
 struct Output {
     parts: [Bytes; 3],
     offset: usize,
+    payload_start: usize,
+    payload_end: usize,
 }
 impl Output {
     fn wire(bytes: Vec<u8>, offset: u64) -> Self {
@@ -48,16 +50,19 @@ impl Output {
         Self {
             parts: [Bytes::from(bytes), Bytes::new(), Bytes::new()],
             offset: offset as usize,
+            payload_start: 0,
+            payload_end: 0,
         }
     }
     fn chunk(frame: Bytes) -> Self {
+        let header = Bytes::from(format!("{:x}\r\n", frame.len()));
+        let payload_start = header.len();
+        let payload_end = payload_start + frame.len();
         Self {
-            parts: [
-                Bytes::from(format!("{:x}\r\n", frame.len())),
-                frame,
-                Bytes::from_static(b"\r\n"),
-            ],
+            parts: [header, frame, Bytes::from_static(b"\r\n")],
             offset: 0,
+            payload_start,
+            payload_end,
         }
     }
     fn len(&self) -> usize {
@@ -75,11 +80,17 @@ impl Output {
             io::IoSlice::new(&part[skip..])
         })
     }
-    fn advance(&mut self, n: usize) {
-        self.offset += n;
+    fn advance(&mut self, n: usize) -> usize {
+        let old = self.offset;
+        let new = old + n;
+        let payload_written = new
+            .min(self.payload_end)
+            .saturating_sub(old.max(self.payload_start));
+        self.offset = new;
         if !self.pending() {
             *self = Self::default();
         }
+        payload_written
     }
     fn snapshot(&self) -> (Vec<u8>, u64) {
         let mut bytes = Vec::with_capacity(self.len());
@@ -276,6 +287,15 @@ pub(crate) async fn accepted(
     client(ClientOwner::new(socket, sub, image, permit), state).await
 }
 
+fn is_peer_close(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
 pub(crate) async fn client(mut owner: ClientOwner, state: Arc<State>) -> Option<ClientOwner> {
     state
         .registry
@@ -288,33 +308,72 @@ pub(crate) async fn client(mut owner: ClientOwner, state: Arc<State>) -> Option<
         tokio::select! {
             biased;
             _ = state.pause.cancelled() => return Some(owner),
-            _ = state.shutdown.cancelled() => return None,
-            _ = retired.cancelled() => return None,
+            _ = state.shutdown.cancelled() => {
+                state.metrics.record_client_disconnect("shutdown");
+                return None;
+            }
+            _ = retired.cancelled() => {
+                state.metrics.record_client_disconnect("retired");
+                return None;
+            }
             ready = owner.socket.writable(), if owner.output.pending() => {
-                if ready.is_err() { return None; }
+                if ready.is_err() {
+                    state.metrics.record_client_disconnect("write_error");
+                    return None;
+                }
                 match owner.socket.try_write_vectored(&owner.output.slices()) {
-                    Ok(0) => return None,
+                    Ok(0) => {
+                        state.metrics.record_client_disconnect("client_closed");
+                        return None;
+                    }
                     Ok(n) => {
-                        owner.output.advance(n);
+                        let payload = owner.output.advance(n);
+                        state.metrics.record_client_bytes_written(payload as u64);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-                    Err(_) => return None,
+                    Err(e) => {
+                        state.metrics.record_client_disconnect(if is_peer_close(&e) {
+                            "client_closed"
+                        } else {
+                            "write_error"
+                        });
+                        return None;
+                    }
                 }
             }
             ready = owner.socket.readable(), if !owner.image.read_eof => {
-                if ready.is_err() { return None; }
+                if ready.is_err() {
+                    state.metrics.record_client_disconnect("read_error");
+                    return None;
+                }
                 let mut byte = [0; 1];
                 match owner.socket.try_read(&mut byte) {
                     Ok(0) => owner.image.read_eof = true, // A request-side half close need not stop its response.
-                    Ok(_) => return None, // Pipelining on a dedicated live-only response is unsupported.
+                    Ok(_) => {
+                        state.metrics.record_client_disconnect("protocol_error");
+                        return None; // Pipelining on a dedicated live-only response is unsupported.
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-                    Err(_) => return None,
+                    Err(e) => {
+                        state.metrics.record_client_disconnect(if is_peer_close(&e) {
+                            "client_closed"
+                        } else {
+                            "read_error"
+                        });
+                        return None;
+                    }
                 }
             }
             frame = owner.sub.recv(), if !owner.output.pending() => {
-                owner.output = Output::chunk(frame?);
+                let Some(frame) = frame else {
+                    state.metrics.record_client_disconnect("retired");
+                    return None;
+                };
+                state.metrics.record_client_frame_sent();
+                owner.output = Output::chunk(frame);
             }
             _ = heartbeat.tick(), if !owner.output.pending() => {
+                state.metrics.record_client_heartbeat_sent();
                 owner.output = Output::chunk(Bytes::from_static(b": heartbeat\n\n"));
             }
         }
@@ -331,11 +390,17 @@ pub(crate) async fn drain(
 ) -> Option<ClientOwner> {
     let retired = owner.sub.cancellation_token();
     loop {
-        if retired.is_cancelled() || state.shutdown.is_cancelled() {
+        if state.shutdown.is_cancelled() {
+            state.metrics.record_client_disconnect("shutdown");
+            return None;
+        }
+        if retired.is_cancelled() {
+            state.metrics.record_client_disconnect("retired");
             return None;
         }
         if !owner.output.pending() {
             if let Some(frame) = owner.sub.try_recv() {
+                state.metrics.record_client_frame_sent();
                 owner.output = Output::chunk(frame);
             } else {
                 return Some(owner);
@@ -343,16 +408,41 @@ pub(crate) async fn drain(
         }
         tokio::select! {
             biased;
-            _ = state.shutdown.cancelled() => return None,
-            _ = retired.cancelled() => return None,
-            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = state.shutdown.cancelled() => {
+                state.metrics.record_client_disconnect("shutdown");
+                return None;
+            }
+            _ = retired.cancelled() => {
+                state.metrics.record_client_disconnect("retired");
+                return None;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                state.metrics.record_client_disconnect("handover_drain_timeout");
+                return None;
+            }
             result = owner.socket.writable() => {
-                if result.is_err() { return None; }
+                if result.is_err() {
+                    state.metrics.record_client_disconnect("write_error");
+                    return None;
+                }
                 match owner.socket.try_write_vectored(&owner.output.slices()) {
-                    Ok(0) => return None,
-                    Ok(n) => owner.output.advance(n),
+                    Ok(0) => {
+                        state.metrics.record_client_disconnect("client_closed");
+                        return None;
+                    }
+                    Ok(n) => {
+                        let payload = owner.output.advance(n);
+                        state.metrics.record_client_bytes_written(payload as u64);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
-                    Err(_) => return None,
+                    Err(e) => {
+                        state.metrics.record_client_disconnect(if is_peer_close(&e) {
+                            "client_closed"
+                        } else {
+                            "write_error"
+                        });
+                        return None;
+                    }
                 }
             }
         }
@@ -619,10 +709,7 @@ async fn drive_source(owner: &mut SourceOwner, state: &State) -> Result<(), Sour
             return Ok(());
         }
         if let Some(bytes) = owner.image.framing.take(&mut owner.image.buffer)? {
-            state
-                .metrics
-                .bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            state.metrics.record_source_bytes(bytes.len() as u64);
             // Always settle the complete decode/publication batch before parking.
             for frame in owner
                 .decoder
@@ -641,6 +728,7 @@ async fn drive_source(owner: &mut SourceOwner, state: &State) -> Result<(), Sour
                         owner.image.epoch = Some(epoch);
                         tracing::Span::current()
                             .record("epoch", owner.image.epoch.as_deref().unwrap());
+                        state.metrics.record_source_ready();
                         tracing::info!("event source ready");
                         state.source_ready.store(true, Ordering::Release);
                     }
@@ -654,7 +742,7 @@ async fn drive_source(owner: &mut SourceOwner, state: &State) -> Result<(), Sour
                             )
                             .await
                             .map_err(|_| SourceFailure("router_admission"))?;
-                        state.metrics.frames.fetch_add(1, Ordering::Relaxed);
+                        state.metrics.record_source_frame();
                     }
                     _ => return Err(SourceFailure("readiness_sequence")),
                 }
@@ -731,6 +819,7 @@ pub(crate) async fn source(
                     state.source_ready.store(false, Ordering::Release);
                     if let Some(epoch) = owner.image.epoch.take() {
                         let _ = state.router.end_epoch(epoch).await;
+                        state.metrics.record_source_retired();
                         attempt = 0;
                         tracing::info!(
                             shutdown = state.shutdown.is_cancelled(),
@@ -754,11 +843,9 @@ pub(crate) async fn source(
         if state.shutdown.is_cancelled() {
             return None;
         }
-        state.metrics.failures.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(
-            reason = result.as_ref().err().map_or("closed", |e| e.0),
-            "event source disconnected; reconnecting"
-        );
+        let reason = result.as_ref().err().map_or("closed", |e| e.0);
+        state.metrics.record_source_failure(reason);
+        tracing::warn!(reason, "event source disconnected; reconnecting");
         let cap = (250u64.saturating_mul(1 << attempt.min(7))).min(30_000);
         attempt = attempt.saturating_add(1);
         tokio::select! {
@@ -785,7 +872,7 @@ mod tests {
         );
         for cut in 0..wire.len() {
             let mut old = Output::chunk(frame.clone());
-            old.advance(cut);
+            let first = old.advance(cut);
             let (snapshot, offset) = old.snapshot();
             let restored = Output::wire(snapshot, offset);
             let remaining: Vec<_> = restored
@@ -794,7 +881,19 @@ mod tests {
                 .flat_map(|s| s.iter().copied())
                 .collect();
             assert_eq!(remaining, wire[cut..], "cut {cut}");
+            let second = old.advance(wire.len() - cut);
+            assert_eq!(
+                first + second,
+                frame.len(),
+                "payload byte accounting cut {cut}"
+            );
         }
+        let mut headers = Output::wire(b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), 0);
+        assert_eq!(
+            headers.advance(19),
+            0,
+            "HTTP headers excluded from SSE bytes"
+        );
     }
 
     fn drain(framing: &mut Framing, buffer: &mut Vec<u8>, output: &mut Vec<u8>) {

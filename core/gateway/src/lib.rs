@@ -20,12 +20,8 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
-use std::{
-    convert::Infallible,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
-use telemetry::{Metrics, method_category};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use telemetry::{ClientDisconnectGuard, Metrics, method_category};
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -281,6 +277,7 @@ async fn source_owner(state: Arc<State>) {
                 let was_ready = epoch.is_some();
                 if let Some(epoch) = epoch {
                     let _ = state.router.end_epoch(epoch).await;
+                    state.metrics.record_source_retired();
                     tracing::info!(
                         shutdown = state.shutdown.is_cancelled(),
                         "source epoch retired"
@@ -299,11 +296,9 @@ async fn source_owner(state: Arc<State>) {
         if state.shutdown.is_cancelled() {
             break;
         }
-        state.metrics.failures.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(
-            reason = result.as_ref().err().map_or("closed", |error| error.0),
-            "event source disconnected; reconnecting"
-        );
+        let reason = result.as_ref().err().map_or("closed", |error| error.0);
+        state.metrics.record_source_failure(reason);
+        tracing::warn!(reason, "event source disconnected; reconnecting");
         let cap = (250u64.saturating_mul(1 << attempt.min(7))).min(30_000);
         attempt = attempt.saturating_add(1);
         let delay = Duration::from_millis(rand::random_range(cap / 2..=cap));
@@ -395,10 +390,7 @@ async fn source_connection(state: &State, epoch: &mut Option<String>) -> Result<
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        state
-            .metrics
-            .bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        state.metrics.record_source_bytes(data.len() as u64);
         // Chunk slicing prevents one transport chunk from allocating an arbitrarily large decoded batch.
         for chunk in data.chunks(8192) {
             for data in decoder
@@ -416,6 +408,7 @@ async fn source_connection(state: &State, epoch: &mut Option<String>) -> Result<
                             .map_err(|_| SourceFailure("router_begin"))?;
                         tracing::Span::current().record("epoch", &new);
                         *epoch = Some(new);
+                        state.metrics.record_source_ready();
                         tracing::info!("event source ready");
                     }
                     UpstreamEvent::Domain { route, event } if epoch.is_some() => {
@@ -428,7 +421,7 @@ async fn source_connection(state: &State, epoch: &mut Option<String>) -> Result<
                             )
                             .await
                             .map_err(|_| SourceFailure("router_admission"))?;
-                        state.metrics.frames.fetch_add(1, Ordering::Relaxed);
+                        state.metrics.record_source_frame();
                     }
                     _ => return Err(SourceFailure("readiness_sequence")),
                 }
@@ -514,21 +507,55 @@ async fn handle(mut request: Request<Incoming>, state: Arc<State>) -> Response<B
                 }
                 let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
                 heartbeat.tick().await;
+                let disconnect_guard = ClientDisconnectGuard::new(
+                    state.metrics.clone(),
+                    state.pause.clone(),
+                    state.shutdown.clone(),
+                );
                 let stream = futures_util::stream::try_unfold(
-                    (subscription, heartbeat, state.shutdown.clone()),
-                    |(mut sub, mut beat, stop)| async move {
+                    (
+                        subscription,
+                        heartbeat,
+                        state.shutdown.clone(),
+                        state.metrics.clone(),
+                        disconnect_guard,
+                    ),
+                    |(mut sub, mut beat, stop, metrics, mut guard)| async move {
                         let bytes = tokio::select! {
                             biased;
-                            _ = stop.cancelled() => return Ok(None),
-                            value = sub.recv() => value.ok_or_else(|| -> BoxError {
-                                // A live-only feed cannot complete successfully: retirement
-                                // means the client must reconnect and refresh. A clean HTTP
-                                // EOF can instead terminate an async iterator without retry.
-                                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Event subscription retired").into()
-                            })?,
-                            _ = beat.tick() => Bytes::from_static(b": heartbeat\n\n"),
+                            _ = stop.cancelled() => {
+                                guard.finish("shutdown");
+                                return Ok(None);
+                            }
+                            value = sub.recv() => match value {
+                                Some(frame) => {
+                                    metrics.record_client_frame_sent();
+                                    metrics.record_client_bytes_written(frame.len() as u64);
+                                    frame
+                                }
+                                None => {
+                                    guard.finish("retired");
+                                    // A live-only feed cannot complete successfully: retirement
+                                    // means the client must reconnect and refresh. A clean HTTP
+                                    // EOF can instead terminate an async iterator without retry.
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "Event subscription retired",
+                                    )
+                                    .into());
+                                }
+                            },
+                            _ = beat.tick() => {
+                                let hb = Bytes::from_static(b": heartbeat\n\n");
+                                metrics.record_client_heartbeat_sent();
+                                metrics.record_client_bytes_written(hb.len() as u64);
+                                hb
+                            }
                         };
-                        Ok::<_, BoxError>(Some((Frame::data(bytes), (sub, beat, stop))))
+                        Ok::<_, BoxError>(Some((
+                            Frame::data(bytes),
+                            (sub, beat, stop, metrics, guard),
+                        )))
                     },
                 );
                 Response::builder()
@@ -611,13 +638,10 @@ async fn handle(mut request: Request<Incoming>, state: Arc<State>) -> Response<B
                             serde_json::json!({"frames":value["queue_frame_target"], "gauges":value["gauges"]}),
                         ),
                         "/_bus/metrics" => {
-                            let mut text = format!(
-                                "bus_proxy_ready {}\nbus_proxy_source_frames_total {}\nbus_proxy_source_bytes_total {}\nbus_proxy_source_failures_total {}\n",
-                                u8::from(value["epoch"].is_string()),
-                                state.metrics.frames.load(Ordering::Relaxed),
-                                state.metrics.bytes.load(Ordering::Relaxed),
-                                state.metrics.failures.load(Ordering::Relaxed)
-                            );
+                            let mut text = String::new();
+                            state
+                                .metrics
+                                .append_prometheus(value["epoch"].is_string(), &mut text);
                             metric_numbers("bus_proxy_router", &value, &mut text);
                             Response::builder()
                                 .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")

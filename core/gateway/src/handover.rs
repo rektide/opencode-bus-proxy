@@ -522,18 +522,11 @@ pub(crate) async fn run(
         progress.dropped = imported.dropped;
         progress.clients = progress.kept.saturating_add(progress.dropped);
         publish_progress(&state, &control.1, &progress);
-        state
-            .metrics
-            .frames
-            .store(imported.metrics[0], Ordering::Relaxed);
-        state
-            .metrics
-            .bytes
-            .store(imported.metrics[1], Ordering::Relaxed);
-        state
-            .metrics
-            .failures
-            .store(imported.metrics[2], Ordering::Relaxed);
+        state.metrics.import_handover(
+            imported.metrics,
+            imported.source.image.last_activity_ms,
+            imported.source.image.epoch.is_some(),
+        );
         for (socket, image, sub) in imported.clients {
             state
                 .registry

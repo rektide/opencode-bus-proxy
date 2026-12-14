@@ -1167,3 +1167,73 @@ async fn obvious_listener_self_targets_are_rejected() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn metrics_track_source_freshness_failure_reasons_and_client_delivery() {
+    let mut harness = Harness::new().await;
+    let source = harness.sources.recv().await.unwrap();
+    harness.ready().await;
+
+    let mut feed = harness.feed(false).await;
+    assert_eq!(feed.next().await.unwrap()["type"], "server.connected");
+    source
+        .send(event("broadcast", None, "freshness-check"))
+        .await
+        .unwrap();
+    assert_eq!(feed.next().await.unwrap()["id"], "freshness-check");
+
+    let metrics_before = harness
+        .client
+        .request(harness.request("GET", "/_bus/metrics", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(metrics_before.status(), StatusCode::OK);
+    let before = String::from_utf8(
+        metrics_before
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(before.contains("bus_proxy_ready 1\n"));
+    assert!(before.contains("bus_proxy_uptime_ms "));
+    assert!(before.contains("bus_proxy_source_frames_total 1\n"));
+    assert!(before.contains("bus_proxy_source_epoch_age_ms "));
+    assert!(before.contains("bus_proxy_source_last_bytes_age_ms "));
+    assert!(before.contains("bus_proxy_source_last_frame_age_ms "));
+    assert!(before.contains("bus_proxy_client_frames_written_total 2\n"));
+    assert!(!before.contains("bus_proxy_client_bytes_written_total 0\n"));
+
+    // Trigger an upstream EOF on the event source and confirm failure-reason and client-retirement tracking.
+    drop(source);
+    assert!(feed.aborted().await);
+    let _next_source = harness.sources.recv().await.unwrap();
+    harness.ready().await;
+
+    let metrics_after = harness
+        .client
+        .request(harness.request("GET", "/_bus/metrics", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(metrics_after.status(), StatusCode::OK);
+    let after = String::from_utf8(
+        metrics_after
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(after.contains("bus_proxy_source_failures_total 1\n"));
+    assert!(after.contains("bus_proxy_source_last_failure_age_ms "));
+    assert!(after.contains("bus_proxy_source_failures_by_reason_total{reason=\"eof\"} 1\n"));
+    assert!(after.contains("bus_proxy_client_disconnects_total{reason=\"retired\"} 1\n"));
+
+    drop(feed);
+    harness.close().await;
+}
