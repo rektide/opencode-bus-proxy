@@ -362,6 +362,17 @@ impl Harness {
                                             tokio::time::sleep(Duration::from_millis(250)).await;
                                             Response::new(full("completed"))
                                         },
+                                        "/api/rpc/secret-plugin/call" => {
+                                            Response::builder()
+                                                .status(400)
+                                                .body(full("{\"type\":\"rpc.unavailable\"}"))
+                                                .unwrap()
+                                        },
+                                        "/api/session/ses_secret_hung/prompt" => {
+                                            let _ = probe_tx.send("prompt-stalled").await;
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                            Response::new(full("late"))
+                                        },
                                         "/upload" | "/cancel-upload" => {
                                             let cancel_probe = request.uri().path() == "/cancel-upload";
                                             if cancel_probe { probe_tx.send("upload-started").await.unwrap(); }
@@ -1235,5 +1246,140 @@ async fn metrics_track_source_freshness_failure_reasons_and_client_delivery() {
     assert!(after.contains("bus_proxy_client_disconnects_total{reason=\"retired\"} 1\n"));
 
     drop(feed);
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn metrics_track_forwarded_traffic_stalls_cancellations_tunnels_and_redact() {
+    let mut harness = Harness::new().await;
+    let _source = harness.sources.recv().await.unwrap();
+    harness.ready().await;
+
+    // Forwarded 4xx (rpc) and 2xx (provider) traffic.
+    let rpc_resp = harness
+        .client
+        .request(harness.request(
+            "POST",
+            "/api/rpc/secret-plugin/call?secret_param=topsecret",
+            full("{}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp.status(), StatusCode::BAD_REQUEST);
+    rpc_resp.into_body().collect().await.unwrap();
+
+    let prov_resp = harness
+        .client
+        .request(harness.request("GET", "/api/provider", full(Bytes::new())))
+        .await
+        .unwrap();
+    assert_eq!(prov_resp.status(), StatusCode::ACCEPTED);
+    prov_resp.into_body().collect().await.unwrap();
+
+    // Active upgraded tunnel.
+    let address = harness.base.strip_prefix("http://").unwrap();
+    let mut tunnel = TcpStream::connect(address).await.unwrap();
+    tunnel
+        .write_all(
+            format!("GET /upgrade HTTP/1.1\r\nHost: {address}\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\nping")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = [0; 256];
+        while !received.ends_with(b"ping") {
+            let n = tunnel.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .unwrap();
+
+    // Start a stalled forwarded session prompt on a raw TCP socket so we can inspect in-flight state and cancel it.
+    let mut stalled_socket = TcpStream::connect(address).await.unwrap();
+    stalled_socket
+        .write_all(
+            format!(
+                "POST /api/session/ses_secret_hung/prompt?token=topsecret HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {}\r\nContent-Length: 2\r\n\r\n{{}}",
+                STANDARD.encode("opencode:secret")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(harness.probes.recv().await, Some("prompt-stalled"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let metrics_raw = String::from_utf8(
+        harness
+            .client
+            .request(harness.request("GET", "/_bus/metrics", full(Bytes::new())))
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_raw.contains("bus_proxy_forward_in_flight 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_responses_total{status_class=\"1xx\"} 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_responses_total{status_class=\"2xx\"} 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_responses_total{status_class=\"4xx\"} 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_category_in_flight{category=\"session\"} 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_tunnels_active 1\n"));
+    assert!(metrics_raw.contains("bus_proxy_forward_tunnels_total 1\n"));
+
+    for sensitive in [
+        "secret-plugin",
+        "secret_param",
+        "topsecret",
+        "ses_secret_hung",
+        &STANDARD.encode("opencode:secret"),
+    ] {
+        assert!(
+            !metrics_raw.contains(sensitive),
+            "leaked {sensitive} in {metrics_raw}"
+        );
+    }
+
+    drop(tunnel);
+    drop(stalled_socket);
+    let mut observed = false;
+    for _ in 0..100 {
+        let body = String::from_utf8(
+            harness
+                .client
+                .request(harness.request("GET", "/_bus/metrics", full(Bytes::new())))
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        if body.contains("bus_proxy_forward_in_flight 0\n")
+            && body.contains("bus_proxy_forward_errors_total{reason=\"client_cancelled\"} 1\n")
+            && body.contains("bus_proxy_forward_category_cancelled_total{category=\"session\"} 1\n")
+            && body.contains("bus_proxy_forward_tunnels_active 0\n")
+        {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        observed,
+        "client cancellation and tunnel teardown were not recorded in /_bus/metrics"
+    );
+
     harness.close().await;
 }

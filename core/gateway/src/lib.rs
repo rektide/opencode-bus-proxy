@@ -21,7 +21,9 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
-use telemetry::{ClientDisconnectGuard, Metrics, method_category};
+use telemetry::{
+    ClientDisconnectGuard, ForwardErrorKind, Metrics, forward_category, method_category,
+};
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -235,10 +237,20 @@ async fn ordinary_connection(
         request.extensions_mut().insert(permit.clone());
         request.extensions_mut().insert(registration.clone());
         let state = service_state.clone();
+        let route = route_category(request.uri().path());
+        let target = if route == "forward" {
+            forward_category(request.uri().path())
+        } else {
+            route
+        };
         let span = tracing::info_span!(
             "http_request",
             method = method_category(request.method()),
-            route = route_category(request.uri().path())
+            route,
+            target,
+            status = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            outcome = tracing::field::Empty,
         );
         async move { Ok::<_, Infallible>(handle(request, state).await) }.instrument(span)
     });
@@ -673,6 +685,7 @@ async fn handle(mut request: Request<Incoming>, state: Arc<State>) -> Response<B
             .headers_mut()
             .append(header::VARY, "Origin".parse().unwrap());
     }
+    tracing::Span::current().record("status", response.status().as_u16());
     response
 }
 fn metric_numbers(prefix: &str, value: &serde_json::Value, output: &mut String) {
@@ -766,6 +779,12 @@ fn strip_hop(headers: &mut HeaderMap, upgrade: bool) {
     }
 }
 async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<Body> {
+    let guard = state.metrics.start_forward(
+        method_category(request.method()),
+        forward_category(request.uri().path()),
+        state.pause.clone(),
+        state.shutdown.clone(),
+    );
     let connection_permit = request
         .extensions_mut()
         .remove::<Arc<OwnedSemaphorePermit>>();
@@ -773,6 +792,10 @@ async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<
         .extensions_mut()
         .remove::<Arc<transport::Registration>>();
     if request.method() == Method::CONNECT {
+        guard.finish_error(
+            ForwardErrorKind::MethodNotAllowed,
+            StatusCode::METHOD_NOT_ALLOWED,
+        );
         return failure(StatusCode::METHOD_NOT_ALLOWED, "CONNECT is unsupported");
     }
     let upgrade = request.headers().contains_key(header::UPGRADE)
@@ -797,14 +820,20 @@ async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<
     .parse()
     {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "Invalid request target"),
+        Err(_) => {
+            guard.finish_error(ForwardErrorKind::BadRequest, StatusCode::BAD_REQUEST);
+            return failure(StatusCode::BAD_REQUEST, "Invalid request target");
+        }
     };
     *request.uri_mut() = uri;
     *request.version_mut() = http::Version::HTTP_11;
     strip_hop(request.headers_mut(), upgrade);
     let request = request.map(|body| body.map_err(|e| -> BoxError { Box::new(e) }).boxed_unsync());
     let response = tokio::select! {
-        _ = state.shutdown.cancelled() => return failure(StatusCode::SERVICE_UNAVAILABLE, "Gateway stopping"),
+        _ = state.shutdown.cancelled() => {
+            guard.finish_error(ForwardErrorKind::Stopping, StatusCode::SERVICE_UNAVAILABLE);
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "Gateway stopping");
+        }
         response = async {
             if upgrade {
                 tokio::time::timeout(state.config.request_timeout, state.client.request(request)).await
@@ -817,12 +846,22 @@ async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<
     };
     let mut response = match response {
         Ok(Ok(value)) => value,
-        Ok(Err(_)) => return failure(StatusCode::BAD_GATEWAY, "Upstream request failed"),
-        Err(_) => return failure(StatusCode::GATEWAY_TIMEOUT, "Upstream response timeout"),
+        Ok(Err(_)) => {
+            guard.finish_error(ForwardErrorKind::BadGateway, StatusCode::BAD_GATEWAY);
+            return failure(StatusCode::BAD_GATEWAY, "Upstream request failed");
+        }
+        Err(_) => {
+            guard.finish_error(
+                ForwardErrorKind::GatewayTimeout,
+                StatusCode::GATEWAY_TIMEOUT,
+            );
+            return failure(StatusCode::GATEWAY_TIMEOUT, "Upstream response timeout");
+        }
     };
     let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switched {
         let Some(downstream) = downstream else {
+            guard.finish_error(ForwardErrorKind::BadGateway, StatusCode::BAD_GATEWAY);
             return failure(StatusCode::BAD_GATEWAY, "Unexpected upstream upgrade");
         };
         let valid_protocol = response
@@ -843,15 +882,19 @@ async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<
             .flat_map(|v| v.split(','))
             .any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
         if !valid_protocol || !valid_connection {
+            guard.finish_error(ForwardErrorKind::BadGateway, StatusCode::BAD_GATEWAY);
             return failure(StatusCode::BAD_GATEWAY, "Invalid upstream upgrade");
         }
         let upstream = hyper::upgrade::on(&mut response);
         let stop = state.shutdown.clone();
         let pause = state.pause.clone();
         let timeout = state.config.request_timeout;
+        let metrics = state.metrics.clone();
+        let tunnel_guard = metrics.start_tunnel();
         state.tasks.spawn(async move {
             let _connection_permit = connection_permit;
             let _registration = registration;
+            let _tunnel_guard = tunnel_guard;
             let transfer = async {
                 let (down, up) =
                     tokio::time::timeout(timeout, async { tokio::try_join!(downstream, upstream) })
@@ -862,9 +905,18 @@ async fn forward(mut request: Request<Incoming>, state: Arc<State>) -> Response<
                         .await;
                 Ok::<(), BoxError>(())
             };
-            tokio::select! { _ = stop.cancelled() => {}, _ = pause.cancelled() => {}, _ = transfer => {} }
+            tokio::select! {
+                _ = stop.cancelled() => {},
+                _ = pause.cancelled() => {},
+                result = transfer => {
+                    if result.is_err() {
+                        metrics.record_tunnel_failure();
+                    }
+                }
+            }
         });
     }
+    guard.finish_response(response.status());
     strip_hop(response.headers_mut(), switched);
     response.map(|body| body.map_err(|e| -> BoxError { Box::new(e) }).boxed_unsync())
 }
